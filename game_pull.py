@@ -661,9 +661,9 @@ def find(rel):
 
 
 # ---- searching the file list -------------------------------------------------------------------------
-# Typing in the search box asks on every letter, so this has to be instant. The names are kept apart
-# from the bulky per-file data, in a small table (shortest first), and each kind of file is held in
-# memory as one block of text that is searched in one go.
+# The names are kept apart from the bulky per-file data, in a small table (shortest first). One kind
+# of file (models, graph objects) is held in memory as one block of text that is searched in one
+# go; "any file" - about 4 million paths, hundreds of MB as text - is searched in the small table.
 _names = {"stamp": None, "blobs": {}}
 
 
@@ -677,8 +677,9 @@ def _write_names(con):
     first. Made when the file list is built - and once, for a list built by an older version."""
     con.execute("DROP TABLE IF EXISTS names")
     con.execute("CREATE TABLE names (low TEXT, ext TEXT)")
-    rows = sorted((r[0] for r in con.execute("SELECT low FROM files")), key=lambda n: (len(n), n))
-    con.executemany("INSERT INTO names VALUES (?, ?)", ((n, _ext_of(n)) for n in rows))
+    con.create_function("amt_ext", 1, _ext_of, deterministic=True)
+    # (sorted by the database, on disk: the game has about 4 million files)
+    con.execute("INSERT INTO names SELECT low, amt_ext(low) FROM files ORDER BY length(low), low")
     con.execute("CREATE INDEX names_ext ON names (ext)")
     con.commit()
 
@@ -698,13 +699,26 @@ def _names_blob(ext):
                 _write_names(con)
                 st = os.stat(p)
                 _names["stamp"] = (st.st_mtime_ns, st.st_size)
-            q = ("SELECT low FROM names WHERE ext = ? ORDER BY rowid", (ext,)) if ext else \
-                ("SELECT low FROM names ORDER BY rowid", ())
+            q = ("SELECT low FROM names WHERE ext = ? ORDER BY rowid", (ext,))
             blob = "\n" + "\n".join(r[0] for r in con.execute(*q)) + "\n"
         finally:
             con.close()
         _names["blobs"][ext] = blob
     return blob
+
+
+def _search_all(words, limit):
+    """Every kind of file: in the small table of names, on disk (shortest first, stopping at the
+    limit)."""
+    con = _db()
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
+            _write_names(con)
+        q = "SELECT f.name FROM (SELECT low FROM names WHERE %s ORDER BY rowid LIMIT ?) n JOIN files f ON f.low = n.low" % \
+            " AND ".join(["instr(low, ?) > 0"] * len(words))
+        return [r[0] for r in con.execute(q, list(words) + [int(limit)])]
+    finally:
+        con.close()
 
 
 def search(text, ext=None, limit=60):
@@ -715,7 +729,9 @@ def search(text, ext=None, limit=60):
     if not words:
         return []
     try:
-        blob = _names_blob(ext.lower() if ext else None)
+        if not ext:
+            return _search_all(words, limit)
+        blob = _names_blob(ext.lower())
         if len(words) > 1:                       # start from the rarest word: fewest lines to look at
             words.sort(key=blob.count)
         first, rest = words[0], words[1:]
