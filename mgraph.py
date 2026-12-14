@@ -634,6 +634,9 @@ def shader_slots(gf, nid, shaders=None):
 
 
 _game_file_cache = {}
+# set by game_ui: fn(near, game path) -> path or None. Pulls a game file that isn't among the loose
+# files out of the game (through the user's Tsaheylu Extractor), into the folder `near` sits in.
+GAME_PULL = [None]
 
 
 def find_game_file(near, rel):
@@ -667,6 +670,11 @@ def find_game_file(near, rel):
         if cur and os.path.isfile(cur):
             out = cur
             break
+    if out is None and GAME_PULL[0] is not None and near:
+        try:
+            out = GAME_PULL[0](near, "/".join(parts))
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] {e}")
     _game_file_cache[key] = out
     return out
 

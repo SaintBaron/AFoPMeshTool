@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 0),
+    "version": (0, 1, 111),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -3718,6 +3718,7 @@ class SWOMTSettings(bpy.types.PropertyGroup):
     sec_tools: bpy.props.BoolProperty(name="Tools", default=False)
     sec_physics: bpy.props.BoolProperty(name="Dangle physics", default=False)
     sec_config: bpy.props.BoolProperty(name="Game config", default=False)
+    sec_game: bpy.props.BoolProperty(name="Game files", default=False)
     pose_as_rest: bpy.props.BoolProperty(
         name="Export pose as rest pose", default=False,
         description="Write the armature's current pose into the exported model as its new rest pose")
@@ -7123,6 +7124,13 @@ class SWOMTPanel(bpy.types.Panel):
                 sec.label(text=f"Dangle physics: {e}"[:120], icon="ERROR")
 
         # ---- game config: force LOD0 -----------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_game", "From the game (Tsaheylu Extractor)", "IMPORT")
+        if sec is not None:
+            try:
+                from . import game_ui
+                game_ui.draw_game(sec, context)
+            except Exception as e:
+                sec.label(text=f"Game files: {e}", icon="ERROR")
         sec = SWOMTPanel._section(layout, SWOMT, "sec_config", "Game config (force LOD0)", "PREFERENCES")
         if sec is not None:
             if asset is None:
@@ -7514,6 +7522,11 @@ def register():
         extras_ui.register()
     except Exception as e:
         print(f"[AFoPMT] materials / dangle physics not available: {e}")
+    try:
+        from . import game_ui
+        game_ui.register()
+    except Exception as e:
+        print(f"[AFoPMT] pulling files from the game not available: {e}")
     bpy.types.Scene.SWOMT = bpy.props.PointerProperty(type=SWOMTSettings)
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
@@ -7527,6 +7540,11 @@ def unregister():
     bpy.types.TOPBAR_MT_file_export.remove(_menu_export)
     for c in (ImportAFoPModel, ExportAFoPModel):
         bpy.utils.unregister_class(c)
+    try:
+        from . import game_ui
+        game_ui.unregister()
+    except Exception as e:
+        print(f"[AFoPMT] {e}")
     try:
         from . import extras_ui
         extras_ui.unregister()

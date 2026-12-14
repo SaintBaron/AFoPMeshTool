@@ -69,6 +69,18 @@ def disk_path(logical, roots):
                 break
         if cur is not None and os.path.isfile(cur):
             return cur
+    # not among the loose files: from the game itself, if that is set up (game_ui)
+    if MG.GAME_PULL[0] is not None and parts:
+        root = next((r for r in roots if r and os.path.isdir(r)), None)
+        if root:
+            try:
+                p = MG.GAME_PULL[0](os.path.join(root, "blue", "x"), "/".join(parts))
+            except Exception as ex:            # noqa: BLE001
+                print(f"[AFoPMT] {ex}")
+                p = None
+            if p:
+                _dir_cache.clear()
+                return p
     return None
 
 

@@ -1,0 +1,20 @@
+[package]
+name = "pp_ooz"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Pandora Paint's Oodle LZ decoder: a C ABI around the oozextract crate (MIT), loaded with ctypes"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+oozextract = "=0.5.7"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "unwind"   # so catch_unwind can turn a decoder panic into an error code
+strip = true
