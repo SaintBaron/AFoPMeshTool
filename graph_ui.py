@@ -1,0 +1,2378 @@
+"""Graph Objects - the AFoP Mesh Tool's .mgraphobject support (panel, operators, export hook).
+
+A model is drawn in the game by the mesh nodes of one or more graph objects (.mgraphobject): each
+node names the model (ModelFile), one mesh inside it (MeshName), its bounds, shaders and the
+constants (textures, switches) wired into it. This keeps those graphs in step with the model and
+lets the rest of them be edited:
+
+  * Linked graphs: picked by the user (Select .mgraphobject; remembered per model). Each linked
+    graph is updated on export: renamed meshes, a renamed model file, new bounds, nodes removed for
+    removed meshes and put back for reverted ones. Nothing is searched for: the tool works on the
+    files it is given.
+  * Textures: pick a mesh's .dds files and each goes in the right slot of its nodes (by the file
+    name's ending against the slot's texture, or the slot's name in the shader). Slots driven by
+    the character's customisation are left alone.
+  * Shaders (optional): point the tool at the .mshader files (or a folder of them) and shader pins
+    show their names, and textures can also fill slots that have none yet.
+  * Advanced editing: the graph's settings, every node's fields, the constants wired into its pins,
+    wiring a new constant into a pin, duplicating and removing nodes, and the whole file as text in
+    Blender's text editor.
+
+Edited graphs are written as .mgraphobject files holding SJSON text (told apart from binary ones by
+their contents): a text graph is overwritten in place (a .bak kept once); a binary one gets a
+'<name>_MOD.mgraphobject' text copy next to it, as the tool does for .mmb files (from then on that
+copy is what is opened and updated), or is replaced with 'Overwrite existing file' (its .bak kept).
+The file work is mgraph.py (and ffbv2.py under it); this file is only Blender.
+"""
+
+import contextlib
+import io
+import os
+import re
+import sys
+
+import bpy
+
+from . import mgraph as MG
+
+_cache = {}           # graph path (normalised) -> MG.GraphFile, with any unsaved edits
+_originals = {}       # graph path -> MG.GraphFile of the file before this tool changed it
+_mesh_counts = {}     # mesh name (lower) -> nodes in the active graph showing it
+_last_log = []        # what the last update / edit did, for the panel
+_filling = False      # (the panel's lists are being refilled: their update callbacks do nothing)
+_FIELD_KINDS_EDITABLE = ("str", "file", "bool", "num", "vec", "word")
+
+
+def _pkg():
+    return sys.modules[__package__]
+
+
+def _asset():
+    return getattr(_pkg(), "asset", None)
+
+
+def _key(path):
+    return os.path.normcase(os.path.abspath(path or ""))
+
+
+def _gs(context):
+    return context.scene.amt_graph
+
+
+def _say(lines):
+    global _last_log
+    _last_log = list(lines)[-12:]
+
+
+@contextlib.contextmanager
+def _quiet():
+    """The .mmb parser prints a lot; keep it out of the console while bounds are read."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        yield
+
+
+# ---- graph files ------------------------------------------------------------------------------------
+def graph_file(path, reload=False):
+    """The cached GraphFile for a path (opened on first use; a binary graph with a text
+    '<name>_MOD.mgraphobject' next to it opens that copy)."""
+    k = _key(MG.working_path(path))
+    gf = _cache.get(k)
+    if gf is None or reload:
+        gf = MG.GraphFile(path)
+        _cache[k] = gf
+    return gf
+
+
+def original_of(path):
+    """The graph as the game has it, to put back nodes from: the binary .mgraphobject an SJSON
+    variant was made from (its authored copy), else the first version of the file opened this
+    session. None if there is none."""
+    base = MG.binary_of(path) or path
+    k = _key(base)
+    if k not in _originals and os.path.isfile(base):
+        try:
+            _originals[k] = MG.GraphFile(base, variant=False)
+        except Exception:                      # noqa: BLE001
+            return None
+    return _originals.get(k)
+
+
+def _status(gf):
+    if gf.baked:
+        return "baked in the game: its authored copy is edited, written as SJSON"
+    return ""
+
+
+def _saved(link, gf, out):
+    """Points a link (and the cache) at the file a graph was written to."""
+    if _key(out) != _key(link.path):
+        _cache.pop(_key(link.path), None)
+        link.path = out
+    _cache[_key(out)] = gf
+
+
+def active_link(context):
+    gs = _gs(context)
+    if 0 <= gs.link_index < len(gs.links):
+        return gs.links[gs.link_index]
+    return None
+
+
+def active_graph(context):
+    link = active_link(context)
+    if link is None or not link.path or not os.path.isfile(link.path):
+        return None
+    try:
+        return graph_file(link.path)
+    except Exception as e:                     # noqa: BLE001
+        link.status = f"can't open: {e}"
+        return None
+
+
+def unload_all(context, keep=()):
+    """Loading a graph replaces what was loaded: everything not in `keep` is taken off the list
+    (nothing on disk changes)."""
+    gs = _gs(context)
+    kept = {_key(p) for p in keep}
+    for i in reversed(range(len(gs.links))):
+        if _key(gs.links[i].path) not in kept:
+            gs.links.remove(i)
+    gs.link_index = min(gs.link_index, len(gs.links) - 1)
+
+
+def link_graph(context, path):
+    """Adds a graph to the linked list (once). -> the link."""
+    gs = _gs(context)
+    for i, l in enumerate(gs.links):
+        if _key(l.path) == _key(path):
+            gs.link_index = i
+            return l
+    path = MG.working_path(path)
+    for i, l in enumerate(gs.links):
+        if _key(l.path) == _key(path):
+            gs.link_index = i
+            return l
+    link = gs.links.add()
+    link.path = path
+    link.enabled = True
+    try:
+        gf = graph_file(path)
+        link.status = _status(gf)
+    except Exception as e:                     # noqa: BLE001
+        link.status = f"can't open: {e}"
+        link.enabled = False
+    gs.link_index = len(gs.links) - 1
+    return link
+
+
+# ---- the graphs chosen for each model, remembered between sessions -------------------------------------------
+def _memory_file():
+    try:
+        d = bpy.utils.user_resource('CONFIG', create=True)
+    except Exception:                          # noqa: BLE001
+        d = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(d, "afop_mesh_tool_graphs.json")
+
+
+def _memory():
+    import json
+    try:
+        with open(_memory_file(), encoding="utf-8") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def remember(model, paths, last_dir=None, **other):
+    """Keeps which graph objects were chosen for a model (by its file name), and the folder last
+    picked from, so the next time that model is loaded they are linked again. Other keys (the
+    shaders, the last texture folder) are kept the same way."""
+    import json
+    d = _memory()
+    models = d.setdefault("models", {})
+    if model:
+        models[model] = [p for p in dict.fromkeys(paths) if p]
+    if last_dir:
+        d["last_dir"] = last_dir
+    d.update(other)
+    try:
+        with open(_memory_file(), "w", encoding="utf-8") as fh:
+            json.dump(d, fh, indent=1)
+    except OSError as e:
+        print(f"[AFoPMT] graph objects: couldn't keep the choice ({e})")
+
+
+def remembered(model):
+    return [p for p in _memory().get("models", {}).get(model, []) if os.path.isfile(p)]
+
+
+def _remember_links(context):
+    gs = _gs(context)
+    if gs.model:
+        remember(gs.model, [l.path for l in gs.links])
+
+
+def load_shaders():
+    """Points mgraph at the .mshader files / folders the user picked (remembered)."""
+    mem = _memory()
+    src = mem.get("shaders") or []
+    if [s for s in src] != MG.SHADERS.sources:
+        MG.SHADERS.set(src)
+    look = mem.get("shader_look")
+    MG.SHADER_LOOK.clear()
+    if isinstance(look, dict):
+        MG.SHADER_LOOK.update({str(k).lower(): {str(a).lower(): str(b) for a, b in v.items()} for k, v in look.items() if isinstance(v, dict)})
+    return len(MG.SHADERS)
+
+
+def save_shader_look(shader, values):
+    """Keeps (values: {label: text}) or forgets (values None) the look saved for a shader, in the
+    tool's settings file."""
+    import json
+    mem = _memory()
+    look = mem.get("shader_look") if isinstance(mem.get("shader_look"), dict) else {}
+    if values is None:
+        look.pop(shader.lower(), None)
+    else:
+        look[shader.lower()] = {k.lower(): v for k, v in values.items()}
+    mem["shader_look"] = look
+    try:
+        with open(_memory_file(), "w", encoding="utf-8") as fh:
+            json.dump(mem, fh, indent=1)
+    except OSError as e:
+        print(f"[AFoPMT] {e}")
+    load_shaders()
+
+
+def mesh_nodes_of(gf, mesh_name, stems):
+    return [i for i in gf.nodes_for_model(stems) if (MG._sval(gf.node(i).get("MeshName")) or "") == mesh_name]
+
+
+def models_named(gf):
+    """The model files a graph's mesh nodes name (file names, sorted)."""
+    out = set()
+    for nid in gf.mesh_nodes():
+        mf = MG._sval(gf.node(nid).get("ModelFile"))
+        if mf:
+            out.add(os.path.basename(mf.replace("\\", "/")))
+    return sorted(out)
+
+
+def names_model(path, stem):
+    try:
+        return bool(graph_file(path).nodes_for_model({stem}))
+    except Exception:                          # noqa: BLE001
+        return False
+
+
+# ---- the model's meshes, read from its file -----------------------------------------------------------
+def model_state(path):
+    """[(name, plain bounds or None)] for each mesh of an .mmb file, LOD0 positions in game space."""
+    P = _pkg()
+    out = []
+    with _quiet():
+        with open(path, "rb") as fh:
+            sk = P.SkeletalMeshAsset()
+            sk.parse(fh)
+        merged = P.get_merged_mmb(path)
+        for m in sk.meshes:
+            b = None
+            if m.lods and m.lods[0].vertex_count:
+                try:
+                    raw = m.extract_mesh_file(merged)
+                    b = MG.plain_bounds(m.lods[0].get_vertex_positions(raw))
+                except Exception:              # noqa: BLE001
+                    b = None
+            out.append((m.name, b))
+    return out
+
+
+def before_export(context, src_path):
+    """What the model was before an export (call before the .mmb is written: with 'Overwrite
+    existing file' the file is gone after). -> a snapshot for after_export, or None."""
+    gs = _gs(context)
+    if not any(l.enabled for l in gs.links) or not src_path or not os.path.isfile(src_path):
+        return None
+    try:
+        return {"path": src_path, "meshes": model_state(src_path)}
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] graph objects: couldn't read {src_path}: {e}")
+        return None
+
+
+def _changes(was, now_path, a):
+    now = model_state(now_path)
+    changes = []
+    try:
+        from . import scene_sync
+        templates = scene_sync.added_templates
+    except Exception:                          # noqa: BLE001
+        templates = {}
+    # meshes this export took out of the model (their objects are gone from the scene): their nodes
+    # go, and the meshes after them are matched without them
+    try:
+        dropped = set(scene_sync.last_dropped)
+    except Exception:                          # noqa: BLE001
+        dropped = set()
+    was_all = was
+    was = [w for w in was_all if w[0] not in dropped]
+    was_at = [k for k, w in enumerate(was_all) if w[0] not in dropped]
+    for w in was_all:
+        if w[0] in dropped:
+            changes.append(MG.MeshChange(len(now), w[0], w[0], True, w[1], None))
+    for i, (now_name, now_b) in enumerate(now):
+        if i >= len(was):                      # a mesh added from the scene
+            changes.append(MG.MeshChange(i, now_name, now_name, False, None, now_b, added=True,
+                                         template=templates.get(now_name)))
+            continue
+        was_name, was_b = was[i]
+        k = was_at[i]
+        m = a.meshes[k] if a is not None and k < len(a.meshes) else None
+        removed = bool(m and (m.zeroed_out_in_session or m.zeroed_out_in_mmb)) or (now_b is None and was_b is not None)
+        changes.append(MG.MeshChange(i, was_name, now_name, removed, was_b, now_b, restored=not removed))
+    return changes
+
+
+def update_linked(context, was_path, was_meshes, now_path, report=None):
+    """Brings every enabled linked graph in step with the model now at `now_path` (it was
+    `was_path`, with `was_meshes`), saves the ones that changed, and points the links at what was
+    written. -> [lines]."""
+    gs = _gs(context)
+    sw = context.scene.SWOMT
+    a = _asset()
+    old_stem = MG.model_stem(was_path)
+    new_stem = MG.model_stem(now_path)
+    base_stem = MG.strip_mod(old_stem)
+    try:
+        changes = _changes(was_meshes, now_path, a)
+    except Exception as e:                     # noqa: BLE001
+        lines = [f"Graph objects not updated: couldn't read {os.path.basename(now_path)} ({e})"]
+        _say(lines)
+        return lines
+    lines = []
+    for link in gs.links:
+        if not link.enabled or not os.path.isfile(link.path):
+            continue
+        name = os.path.basename(link.path)
+        try:
+            gf = graph_file(link.path)
+            load_shaders()
+            for ch in changes:                 # a new mesh: which texture kinds its material has
+                if ch.added:
+                    o, sl = _mesh_material(ch.now_name)
+                    files, _p = material_textures(o or bpy.data.objects.get(f"{ch.now_name}_LOD0"), sl)
+                    ch.roles = tuple(r or MG._tsplit(f)[1] for f, r in files)
+                    try:
+                        from . import scene_sync
+                        ch.template = scene_sync.split_parent.get(ch.now_name) or ch.template
+                    except Exception:          # noqa: BLE001
+                        pass
+            # a graph that shows another model (picked to stand in for this one, e.g. for a model made
+            # from scratch): the model it shows most is the one replaced
+            g_old, retarget = old_stem, False
+            if made_from_scratch(now_path) and not gf.nodes_for_model({old_stem, new_stem, base_stem}):
+                other = MG.main_model(gf)
+                if other:
+                    g_old, retarget = other, True
+            rel = MG.game_path(now_path)
+            rel = (rel.rsplit("/", 1)[0] + "/" + new_stem + ".mmb") if rel and "/" in rel else None
+            log = MG.sync_model(gf, g_old, new_stem, changes, new_model_rel=rel, original=original_of(link.path),
+                                original_stems=(base_stem,))
+            if retarget:
+                log.insert(0, f"this graph showed '{g_old}': pointed at '{new_stem}'")
+            try:
+                from . import scene_sync
+                state = model_state(now_path)
+                made = set(scene_sync.created_meshes(a)) | set(_parts())
+                # ...and any mesh that is in the scene with a textured material and that no node of
+                # the graph draws: the texture says it is meant to be seen. (A game mesh this graph
+                # leaves to another graph comes in with no material, so it is left alone.)
+                made |= _textured_unshown(gf, {g_old, old_stem, new_stem, base_stem}, state)
+                log += MG.reconcile(gf, {g_old, new_stem, base_stem}, state,
+                                    add=[n for n, b in state if (n in made or retarget) and b is not None],
+                                    remove_unknown=retarget or made_from_scratch(now_path),
+                                    bones=[b.name for b in a.bones] if a is not None else None,
+                                    original=original_of(link.path), original_stems=(base_stem, old_stem, g_old),
+                                    model_file=rel)
+                if retarget:
+                    for n, b in state:
+                        if b is not None:
+                            for nid in mesh_nodes_of(gf, n, {new_stem}):
+                                MG.set_plain_bounds(gf, nid, b)
+            except Exception as e:             # noqa: BLE001
+                log.append(f"not reconciled with the model: {e}")
+            try:                               # replaced meshes: the new geometry's own box
+                from . import scene_sync
+                for ch in changes:
+                    if ch.now_name in scene_sync.changed_bounds and ch.now_bounds and not ch.removed:
+                        for nid in mesh_nodes_of(gf, ch.now_name, {g_old, old_stem, new_stem, base_stem}):
+                            if MG.set_plain_bounds(gf, nid, ch.now_bounds):
+                                log.append(f"node {nid} ({ch.now_name}): bounds set from its new geometry")
+            except Exception as e:             # noqa: BLE001
+                log.append(f"bounds not set: {e}")
+            # (sync_model can't put back a node for a mesh the game's graph never had: reconcile made it)
+            # (the per-mesh "add one" hint named a button that is gone; what is really missing is listed
+            # as INCOMPLETE below)
+            log = [l for l in log if "no node for it was found to put back" not in l]
+            try:                               # by what the files hold, whatever this export did or
+                _reshaped.clear()              # didn't do: a node whose box is another shape's
+                for n, b in model_state(now_path):
+                    if b is None or not _in_scene(n):
+                        continue
+                    for nid in mesh_nodes_of(gf, n, {g_old, old_stem, new_stem, base_stem}):
+                        if bounds_far(gf, nid, b):
+                            _reshaped.add(n)
+                            if MG.set_plain_bounds(gf, nid, b):
+                                log.append(f"node {nid} ({n}): its box was another shape's - set from the mesh the model holds")
+            except Exception as e:             # noqa: BLE001
+                log.append(f"bounds not checked: {e}")
+            log += textures_from_materials(context, gf, link.path, {g_old, old_stem, new_stem, base_stem}, now_path)
+            if not gf.dirty:
+                lines.append(f"{name}: already up to date")
+                lines += [f"{name}: {l}" for l in log]
+                continue
+            out = gf.save(overwrite=sw.overwrite_existing)
+            _saved(link, gf, out)
+            link.status = f"updated ({len(log)} change{'s' if len(log) != 1 else ''})"
+            lines.append(f"{name} -> {os.path.basename(out)}: " + "; ".join(log[:6])
+                         + (f" (+{len(log) - 6} more)" if len(log) > 6 else ""))
+        except Exception as e:                 # noqa: BLE001
+            link.status = f"not updated: {e}"
+            lines.append(f"{name}: not updated - {e}")
+    # every drawn mesh of the model must have a node, and every texture on the scene's materials
+    # must be on one: said loudly when not, rather than left for the game to show
+    try:
+        for link in gs.links:
+            if link.enabled and os.path.isfile(link.path):
+                gfc = graph_file(link.path)
+                nm = os.path.basename(link.path)
+                mine = gfc.nodes_for_model({old_stem, new_stem, base_stem})
+                other = MG.main_model(gfc)
+                if not mine and other and not made_from_scratch(now_path):
+                    # a graph of another model, loaded for a game model: nothing of it is this model's
+                    lines.append(f"{nm}: INCOMPLETE - this graph object draws '{other}', not '{new_stem}': nothing in it "
+                                 "was changed. Load this model's own graph object (More > Find lists them)")
+                    continue
+                for gap in graph_gaps(gfc, {old_stem, new_stem, base_stem}, now_path):
+                    lines.append(f"{nm}: INCOMPLETE - {gap}")
+                lines += [f"{nm}: {l}" for l in _skeleton_notes(gfc, mine, {old_stem, new_stem, base_stem})]
+        lines += _other_graphs_note(gs, {old_stem, new_stem, base_stem})
+    except Exception as e:                     # noqa: BLE001
+        lines.append(f"graph check not run: {e}")
+    gs.model = new_stem
+    _remember_links(context)
+    _say(lines)
+    refresh(context)
+    if report and lines:
+        bad = any("not updated" in l or "INCOMPLETE" in l for l in lines)
+        if bad:
+            lines = [l for l in lines if "INCOMPLETE" in l or "not updated" in l] + [l for l in lines if "INCOMPLETE" not in l and "not updated" not in l]
+        report({'WARNING'} if bad else {'INFO'}, "Graph objects: " + " | ".join(lines)[:400])
+    return lines
+
+
+def _skeleton_notes(gf, nodes, stems):
+    """After an export that changed the skeleton: bones the graph still names though they were
+    removed, and a model whose meshes are posed by a skeleton that isn't its own (the wearer's, a
+    shared one): bones added or moved in this model only count if that skeleton has them too."""
+    out = []
+    try:
+        from . import scene_sync
+        removed, changed = list(scene_sync.last_removed_bones), list(scene_sync.last_skeleton_change)
+    except Exception:                          # noqa: BLE001
+        return out
+    if removed:
+        text = gf.text()
+        named = [b for b in removed if ('"' + b + '"') in text]
+        if named:
+            out.append("INCOMPLETE - the graph still names bone(s) removed from the model's skeleton ("
+                       + ", ".join(named[:5]) + (" ..." if len(named) > 5 else "")
+                       + "): a Skeleton node's bone list or a node's bounds bone. Put the bone back, or take the name out under More")
+    if changed and nodes:
+        src = set()
+        for nid in nodes:
+            if gf.type(nid) != "prefab:MeshSkinned":
+                continue
+            feed = [a for a, _sp, dp in gf.doc.inputs(nid) if dp == 1]
+            if not feed:
+                continue
+            a = feed[0]
+            mma = MG._sval(gf.node(a).get("MMAFile")) if gf.node(a).get("MMAFile") else ""
+            if gf.type(a) == "prefab:Skeleton" and MG.model_stem(mma) in {s.lower() for s in stems}:
+                continue
+            src.add(gf.label(a) if not mma else f"{gf.type(a).split(':')[-1]}: {os.path.basename(mma)}")
+        if src:
+            out.append("NOTE - the skeleton changed (" + ", ".join(changed) + "), but this model's meshes are posed by "
+                       + "; ".join(sorted(src)[:3]) + ", not by the model's own skeleton: a bone added or moved here only "
+                       "takes effect if that skeleton has it too")
+    return out
+
+
+def _other_graphs_note(gs, stems):
+    """Other graph objects beside the loaded one that draw the same model (670 of the game's 2,259
+    models are drawn by several: _cin, _codex, _character... variants): they are not updated."""
+    linked = {os.path.normcase(os.path.abspath(l.path)) for l in gs.links}
+    found = []
+    for folder in {os.path.dirname(os.path.abspath(l.path)) for l in gs.links if l.enabled}:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for f in names:
+            p = os.path.join(folder, f)
+            if not f.lower().endswith(".mgraphobject") or os.path.normcase(p) in linked:
+                continue
+            if any(graph_names_model_fast(p, s) for s in stems if s):
+                found.append(f)
+    if not found:
+        return []
+    return [f"NOTE - {len(found)} other graph object(s) in this folder draw this model too and were left as they are: "
+            + ", ".join(found[:4]) + (" ..." if len(found) > 4 else "")
+            + ". Load each and press Update if it should follow"]
+
+
+def _textured_unshown(gf, stems, state):
+    """Names of the model's meshes that have geometry, are in the scene, carry a material with at
+    least one image texture, and have no node in the graph."""
+    out = set()
+    for n, b in state:
+        if b is None or not _in_scene(n) or mesh_nodes_of(gf, n, stems):
+            continue
+        try:
+            obj, slot = _mesh_material(n)
+            obj = obj or bpy.data.objects.get(f"{n}_LOD0")
+            files, _problems = material_textures(obj, slot)
+        except Exception:                      # noqa: BLE001
+            files = []
+        if files:
+            out.add(n)
+    return out
+
+
+def graph_gaps(gf, stems, model_path):
+    """What a graph still lacks for the model at `model_path` and the scene's materials:
+    a drawn mesh of the model with no node, or an image texture of a material on the model's objects
+    that no node of the graph points at. -> [lines] (empty: complete)."""
+    out = []
+    try:
+        state = model_state(model_path)
+    except Exception as e:                     # noqa: BLE001
+        return [f"couldn't read {os.path.basename(model_path)} to check ({e})"]
+    wanted = set(stems) | {MG.main_model(gf)} if not any(gf.nodes_for_model(set(stems))) else set(stems)
+    for n, b in state:
+        if b is not None and _in_scene(n) and not n.endswith(("_CLOTH_SIM", "_SIMULATION")) and not mesh_nodes_of(gf, n, wanted):
+            out.append(f"mesh '{n}' is in the model but no node of the graph draws it")
+    used = set()
+    for nid in gf.mesh_nodes():
+        for a, _sp, dp in gf.doc.inputs(nid):
+            if MG.is_texture_pin(dp):
+                v = MG._sval(gf.node(a).get("value")) or ""
+                used.add(os.path.splitext(os.path.basename(v.replace("\\", "/")))[0].lower())
+    try:
+        from . import scene_sync
+        objs = scene_sync._model_objects(_asset()) if _asset() is not None else []
+    except Exception:                          # noqa: BLE001
+        objs = []
+    told = set()
+    for o in objs:
+        if o.get("amt_ignore") or re.search(r"_LOD[1-9]\d*(\.\d{3})?$", o.name):
+            continue
+        try:
+            from . import scene_sync
+            slots = scene_sync._used_slots(o)
+        except Exception:                      # noqa: BLE001
+            slots = [None]
+        for sl in slots:
+            files, _p = material_textures(o, sl)
+            mat = o.material_slots[sl].material.name if sl is not None and sl < len(o.material_slots) and o.material_slots[sl].material else "?"
+            for f, _role in files:
+                stem = os.path.splitext(os.path.basename(f))[0].lower()
+                if stem not in used and (mat, stem) not in told:
+                    told.add((mat, stem))
+                    more = (" - the object has several materials: use Export, which makes each "
+                            "material's faces a mesh of the model with a node of its own") if len(slots) > 1 else ""
+                    out.append(f"texture '{os.path.basename(f)}' of material '{mat}' (object '{o.name}') is on no node{more}")
+    return out
+
+
+# ---- textures from the meshes' Blender materials ---------------------------------------------------------
+# the file-name ending a texture stands for, by the material input it feeds
+_SOCKET_ROLES = (("base color", "d"), ("color", "d"), ("normal", "n"), ("roughness", "m"), ("metallic", "m"),
+                 ("specular", "m"), ("alpha", "a"), ("emission", "e"), ("height", "h"), ("displacement", "h"))
+
+
+def _image_role(node, depth=0):
+    """What an image texture node feeds: a Principled BSDF input, a Normal Map, a Displacement...
+    followed through up to three nodes. -> a file-name ending ('d', 'n'...) or None."""
+    if depth > 3:
+        return None
+    for out in node.outputs:
+        for link in out.links:
+            to, sock = link.to_node, link.to_socket.name.lower()
+            if to.type in ('NORMAL_MAP',):
+                return "n"
+            if to.type in ('DISPLACEMENT', 'BUMP'):
+                return "h" if to.type == 'DISPLACEMENT' else "n"
+            if to.type.startswith('BSDF') or to.type in ('EMISSION', 'OUTPUT_MATERIAL'):
+                for key, role in _SOCKET_ROLES:
+                    if sock.startswith(key):
+                        return role
+                continue
+            r = _image_role(to, depth + 1)
+            if r:
+                return r
+    return None
+
+
+def material_textures(obj, slot_index=None):
+    """The image textures of one of an object's materials - `slot_index`, else the first material its
+    faces use (each other material is a mesh of its own): [(file path, role or None)], [problems]."""
+    out, problems = [], []
+    if obj is None:
+        return out, problems
+    slots = list(getattr(obj, "material_slots", []))
+    if slot_index is None and slots:
+        used = sorted({p.material_index for p in obj.data.polygons}) if obj.type == 'MESH' else []
+        slot_index = used[0] if used and used[0] < len(slots) else 0
+    for slot in ([slots[slot_index]] if slots and slot_index is not None and slot_index < len(slots) else []):
+        mat = slot.material
+        if mat is None or not mat.use_nodes or mat.node_tree is None:
+            continue
+        # a material built from the game's graph (Materials > Build) shows the game's own textures:
+        # those are what the graph already holds, so only images the user put in since count
+        built = bool(mat.get("afop_material_source"))
+        for n in mat.node_tree.nodes:
+            if n.type != 'TEX_IMAGE' or n.image is None:
+                continue
+            img = n.image
+            if built and img.get("afop_asset_path"):
+                continue
+            path = bpy.path.abspath(img.filepath_raw or img.filepath or "")
+            if not path or img.packed_file is not None and not os.path.isfile(path):
+                problems.append(f"{obj.name}: image '{img.name}' has no file on disk")
+                continue
+            role = _image_role(n)
+            if not path.lower().endswith((".dds", ".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff")):
+                dds = _dds_beside(path)
+                if dds is None:
+                    problems.append(f"{obj.name}: {os.path.basename(path)} isn't a .dds or an image the tool converts (and there's no "
+                                    f"{os.path.splitext(os.path.basename(path))[0]}.dds next to it)")
+                    continue
+                path = dds
+            if not os.path.isfile(path):
+                problems.append(f"{obj.name}: {path} doesn't exist")
+                continue
+            if path not in [p for p, _r in out]:
+                out.append((path, role))
+    return out, problems
+
+
+NON_COLOUR = ("n", "nrm", "normal", "m", "mat", "material", "h", "height", "disp", "mask", "msk", "r", "regions", "ao", "a", "alpha", "o")
+
+
+def is_colour(path, role=None):
+    """Whether a texture holds colour (sRGB-encoded) rather than data (normals, material, masks...)."""
+    k = role or MG._tsplit(path)[1]
+    return k not in NON_COLOUR
+
+
+def texture_gain():
+    """The export option 'Converted texture brightness' (1 = as the image is)."""
+    try:
+        return max(0.05, min(4.0, float(bpy.context.scene.SWOMT.texture_brightness)))
+    except Exception:                          # noqa: BLE001
+        return 1.0
+
+
+def _dds_gain(h):
+    """The brightness a .dds of this tool was written with (noted in the header's unused bytes)."""
+    import struct
+    return struct.unpack("<f", h[36:40])[0] if h[32:36] == b"AFOP" else 1.0
+
+
+def _apply_gain(c, gain, np):
+    """sRGB-encoded colour values scaled in light (as the game's lighting sees them)."""
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4) * gain
+    lin = np.clip(lin, 0.0, 1.0)
+    return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * lin ** (1 / 2.4) - 0.055)
+
+
+def image_to_dds(path, dest_dir, srgb=True):
+    """A texture the game can't be relied on to read (.png, .tga, .jpg...) as a .dds next to the
+    model: uncompressed RGBA8, one mip, DX10 header - the plain loose-file form the game's own
+    loose .dds files take (single mip, DX10). Read through Blender, so any format it opens works.
+    Colour textures are marked sRGB (PNG colours are sRGB-encoded; marked as plain numbers the game
+    shows them washed out), data textures (normal, material, masks) are not.
+    -> the .dds path, or None."""
+    import struct
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    stem = os.path.splitext(os.path.basename(path))[0]
+    out = os.path.join(dest_dir, stem + ".dds")
+    fmt = 29 if srgb else 28                   # R8G8B8A8_UNORM_SRGB for colour, _UNORM for data
+    gain = texture_gain() if (srgb and np is not None) else 1.0
+    try:
+        if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(path):
+            with open(out, "rb") as fh:
+                h = fh.read(132)
+            if h[84:88] == b"DX10" and struct.unpack("<I", h[128:132])[0] == fmt and abs(_dds_gain(h) - gain) < 1e-4:
+                return out                     # (already converted, and not older than the image)
+        if os.path.isfile(out):
+            with open(out, "rb") as fh:
+                h = fh.read(132)
+            if not (h[84:88] == b"DX10" and struct.unpack("<I", h[128:132])[0] in (28, 29)):
+                return out                     # (a .dds the user made themselves: used as it is)
+    except OSError:
+        pass
+    img = None
+    try:
+        img = bpy.data.images.load(path, check_existing=False)
+        w, h = img.size
+        if not w or not h:
+            return None
+        n = w * h * 4
+        if np is not None:
+            px = np.empty(n, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            px = np.clip(px, 0.0, 1.0).reshape(h, w, 4)
+            if abs(gain - 1.0) > 1e-4:
+                px[..., :3] = _apply_gain(px[..., :3], gain, np)
+            px = (px * 255.0 + 0.5).astype(np.uint8)[::-1]
+            body = px.tobytes()
+        else:
+            fl = list(img.pixels)
+            rows = [bytes(int(max(0.0, min(1.0, v)) * 255 + 0.5) for v in fl[y * w * 4:(y + 1) * w * 4])
+                    for y in range(h)]
+            body = b"".join(reversed(rows))
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] couldn't convert {path}: {e}")
+        return None
+    finally:
+        if img is not None:
+            bpy.data.images.remove(img)
+    head = struct.pack("<4s7I4sf36x", b"DDS ", 124, 0x100F, h, w, w * 4, 0, 1, b"AFOP", gain)
+    pf = struct.pack("<2I4s5I", 32, 0x4, b"DX10", 0, 0, 0, 0, 0)
+    caps = struct.pack("<5I", 0x1000, 0, 0, 0, 0)
+    dx10 = struct.pack("<5I", fmt, 3, 0, 1, 0)  # 2D, 1 element
+    with open(out, "wb") as fh:
+        fh.write(head + pf + caps + dx10 + body)
+    return out
+
+
+GAME_PNG = "game_png"
+_PNG_TAG = b"tEXtafop\0linear"
+
+
+def _png_is_game_copy(path):
+    """Whether a .png is one this tool wrote for the game (it carries a marker)."""
+    try:
+        with open(path, "rb") as fh:
+            return _PNG_TAG in fh.read(256)
+    except OSError:
+        return False
+
+
+def _png_gain(path):
+    import re as _re
+    try:
+        with open(path, "rb") as fh:
+            m = _re.search(rb"afop\0linear g=([0-9.]+)", fh.read(256))
+        return float(m.group(1)) if m else 1.0
+    except (OSError, ValueError):
+        return 1.0
+
+
+def png_for_game(path, dest_dir):
+    """A colour .png as the game needs it. The game reads a .png's numbers as plain light levels,
+    not as sRGB colour, so an ordinary .png shows pale and washed out. This writes a copy whose
+    numbers are the light levels (in dest_dir/game_png, same file name) and leaves the original
+    alone. -> the copy's path, or None."""
+    import struct, zlib
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    if _png_is_game_copy(path):
+        return path
+    gain = texture_gain()
+    out_dir = os.path.join(dest_dir, GAME_PNG)
+    out = os.path.join(out_dir, os.path.basename(path))
+    try:
+        if os.path.isfile(out) and _png_is_game_copy(out) and os.path.getmtime(out) >= os.path.getmtime(path) \
+                and abs(_png_gain(out) - gain) < 1e-4:
+            return out
+    except OSError:
+        pass
+    img = None
+    try:
+        img = bpy.data.images.load(path, check_existing=False)
+        w, h = img.size
+        if not w or not h:
+            return None
+        px = np.empty(w * h * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        px = np.clip(px, 0.0, 1.0).reshape(h, w, 4)[::-1]
+        c = px[..., :3]
+        lin = np.clip(np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4) * gain, 0.0, 1.0)
+        px = np.concatenate([lin, px[..., 3:]], axis=2)
+        b = (px * 255.0 + 0.5).astype(np.uint8)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] couldn't convert {path}: {e}")
+        return None
+    finally:
+        if img is not None:
+            bpy.data.images.remove(img)
+    raw = np.zeros((h, w * 4 + 1), dtype=np.uint8)
+    raw[:, 1:] = b.reshape(h, w * 4)
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        with open(out, "wb") as fh:
+            fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">2I5B", w, h, 8, 6, 0, 0, 0))
+                     + chunk(b"tEXt", b"afop\0linear g=%.4f" % gain) + chunk(b"IDAT", zlib.compress(raw.tobytes(), 6))
+                     + chunk(b"IEND", b""))
+    except OSError as e:
+        print(f"[AFoPMT] couldn't write {out}: {e}")
+        return None
+    return out
+
+
+def game_image(path, dest_dir, colour):
+    """The file the graph should name for an image: a .dds as it is, a colour .png as its game copy
+    (png_for_game), a data .png as it is, anything else as a .dds. -> path or None."""
+    low = path.lower()
+    if low.endswith(".dds"):
+        return path
+    try:
+        to_dds = bool(bpy.context.scene.SWOMT.textures_to_dds)
+    except Exception:                          # noqa: BLE001
+        to_dds = True
+    if low.endswith(".png") and not to_dds:
+        if not colour:
+            return path
+        return png_for_game(path, dest_dir) or image_to_dds(path, dest_dir, srgb=True) or _dds_beside(path)
+    return image_to_dds(path, dest_dir, srgb=colour) or _dds_beside(path)
+
+
+def _place_beside_model(path, model_path, gf, nodes, lines, mesh_name):
+    """A texture that isn't under a game folder: copied next to the exported model, and named by the
+    model's own game folder (where the game loads the model from, so the texture loads from there
+    too). -> its game path, or None."""
+    import shutil
+    folder = None
+    g = MG.game_path(model_path)
+    if g:
+        folder = g.rsplit("/", 1)[0]
+    else:
+        mf = MG._sval(gf.node(nodes[0]).get("ModelFile")) if nodes else ""
+        if mf and "/" in mf:
+            folder = mf.replace("\\", "/").rsplit("/", 1)[0]
+    if not folder:
+        lines.append(f"{mesh_name}: {os.path.basename(path)} isn't under a game folder and the model's folder "
+                     "isn't known: not used")
+        return None
+    sub = GAME_PNG if os.path.basename(os.path.dirname(os.path.abspath(path))) == GAME_PNG and _png_is_game_copy(path) else ""
+    dest = os.path.join(os.path.dirname(model_path), sub, os.path.basename(path))
+    if sub:
+        folder = folder + "/" + sub
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.abspath(dest) != os.path.abspath(path):
+            shutil.copy2(path, dest)
+            lines.append(f"{mesh_name}: {os.path.basename(path)} copied next to the model")
+    except OSError as e:
+        lines.append(f"{mesh_name}: couldn't copy {os.path.basename(path)} next to the model ({e})")
+        return None
+    return folder + "/" + os.path.basename(path)
+
+
+def _dds_beside(path):
+    d, b = os.path.split(path)
+    stem = os.path.splitext(b)[0].lower()
+    try:
+        for f in os.listdir(d or "."):
+            if f.lower() == stem + ".dds":
+                return os.path.join(d, f)
+    except OSError:
+        pass
+    return None
+
+
+def _is_fresh_geometry(name):
+    """A mesh whose geometry isn't the game's any more (replaced this export, or new): textures
+    the old model had for its own UV layout don't fit it."""
+    try:
+        from . import scene_sync
+        if name in _reshaped or name in _parts():      # (a material's faces are never the game's mesh)
+            return True
+        return (name in scene_sync.changed_bounds or name in scene_sync.added_templates
+                or name in scene_sync.split_parent or name in scene_sync.created_meshes(_asset()))
+    except Exception:                          # noqa: BLE001
+        return False
+
+
+def _mesh_material(name):
+    """(object, material slot) a mesh's textures come from, or (None, None). Worked out from the
+    scene as it is now:
+      * the mesh's own LOD0 object, with the first material its faces use (slot None) - during an
+        export a material's faces are an object of their own, and after one the scene shows each
+        mesh as its own object;
+      * else (no export yet: one object with several materials) the object and slot of the material
+        this mesh is the faces of.
+    (Up to v0.1.84 the slot number noted at the last export was used afterwards on the object read
+    back from the model, which has one material in slot 0: a part mesh then got no textures.)"""
+    try:
+        from . import scene_sync
+        a = _asset()
+        cands = [f"{name}_LOD0"]
+        for m in (a.meshes if a is not None else []):
+            if m.name == name and m.lods and m.lods[0].blender_obj_name:
+                cands.insert(0, m.lods[0].blender_obj_name)
+        for on in cands:
+            o = bpy.data.objects.get(on)
+            if o is not None and o.type == 'MESH' and len(o.data.polygons):
+                return o, None
+        part = scene_sync.material_parts(a).get(name)
+        if part and part[1] and bpy.data.objects.get(part[1]) is not None:
+            return bpy.data.objects.get(part[1]), part[2]
+        on, slot = scene_sync.mesh_materials.get(name, (None, None))
+        o = bpy.data.objects.get(on) if on else None
+        if o is not None and (slot is None or slot < len(o.material_slots)):
+            return o, slot
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] {e}")
+    return None, None
+
+
+def _parts():
+    """{part mesh: (base mesh, object name, slot)}: see scene_sync.material_parts."""
+    try:
+        from . import scene_sync
+        return scene_sync.material_parts(_asset())
+    except Exception:                          # noqa: BLE001
+        return {}
+
+
+def _in_scene(name):
+    """Does the scene hold this mesh of the model: an object of its own, or a material's faces?"""
+    if bpy.data.objects.get(f"{name}_LOD0") is not None or name in _parts():
+        return True
+    a = _asset()
+    for m in (a.meshes if a is not None else []):
+        if m.name == name and m.lods and m.lods[0].blender_obj_name and bpy.data.objects.get(m.lods[0].blender_obj_name) is not None:
+            return True
+    return False
+
+
+def bounds_far(gf, nid, b):
+    """Is a node's box that of another shape than the mesh the model holds now (`b`, plain bounds)?
+    Size or centre off by more than 15% of the mesh's size - the game's own boxes are within 2% of
+    the plain one on nine nodes in ten, so this is a replaced mesh, not a rounding matter."""
+    if not b:
+        return False
+    n = gf.node(nid)
+    lo, hi = MG._vec(n.get("AABBMin")), MG._vec(n.get("AABBMax"))
+    size = max(b["max"][i] - b["min"][i] for i in range(3)) or 1.0
+    if lo and hi and len(lo) == 3 and len(hi) == 3:
+        return any(abs((hi[i] - lo[i]) - (b["max"][i] - b["min"][i])) > 0.15 * size
+                   or abs((hi[i] + lo[i]) / 2 - b["center"][i]) > 0.15 * size for i in range(3))
+    c, r = MG._vec(n.get("center")), MG._num(n.get("radius"))
+    if c and len(c) == 3 and r:
+        return abs(r - b["sphere"]) > 0.15 * max(b["sphere"], 1e-9) or any(abs(c[i] - b["center"][i]) > 0.15 * size for i in range(3))
+    return False
+
+
+_reshaped = set()     # meshes whose node boxes were another shape's at the last update (see bounds_far)
+
+
+def _mesh_object(a, mesh):
+    for li, lod in enumerate(mesh.lods[:1]):
+        for nm in (lod.blender_obj_name, f"{mesh.name}_LOD{li}"):
+            o = bpy.data.objects.get(nm) if nm else None
+            if o is not None:
+                return o
+    return None
+
+
+def textures_from_materials(context, gf, link_path, stems, model_path):
+    """Puts the image textures of each mesh's Blender material (LOD0 object) into the slots of the
+    mesh's nodes. -> [lines]."""
+    lines = []
+    try:
+        names = [n for n, _b in model_state(model_path)]
+    except Exception:                          # noqa: BLE001
+        return lines
+    a = _asset()
+    by_name = {m.name: m for m in (a.meshes if a is not None else [])}
+    for name in names:
+        m = by_name.get(name)
+        obj, slot = _mesh_material(name)
+        if obj is None:
+            obj = _mesh_object(a, m) if m is not None else bpy.data.objects.get(f"{name}_LOD0")
+        files, problems = material_textures(obj, slot)
+        lines += problems
+        if not files:
+            continue
+        # an image whose role can't be told (not plugged into a known input, no _d/_n... ending) is
+        # the colour when nothing else is
+        kinds = [r or (MG._tsplit(p_)[1] if MG._tsplit(p_)[1] in MG.SUFFIX_WORDS else None) for p_, r in files]
+        if "d" not in kinds and None in kinds:
+            i = kinds.index(None)
+            files[i] = (files[i][0], "d")
+        nodes = mesh_nodes_of(gf, name, stems)
+        if not nodes:
+            continue
+        paths, roles = [], {}
+        for p, role in files:
+            if not p.lower().endswith(".dds"):
+                d = game_image(p, os.path.dirname(p) if MG.game_path(p, link_path) else os.path.dirname(model_path),
+                               is_colour(p, role))
+                if d is None:
+                    lines.append(f"{name}: couldn't make a game copy of {os.path.basename(p)}: not used")
+                    continue
+                if d != p:
+                    if not role and MG._tsplit(p)[1] in MG.SUFFIX_WORDS:
+                        role = MG._tsplit(p)[1]
+                    where = GAME_PNG + "/" if os.path.basename(os.path.dirname(d)) == GAME_PNG else ""
+                    lines.append(f"{name}: {os.path.basename(p)} written for the game as {where}{os.path.basename(d)}")
+                p = d
+            g = MG.game_path(p, link_path) or _place_beside_model(p, model_path, gf, nodes, lines, name)
+            if g is None:
+                continue
+            paths.append(g)
+            if role:
+                roles[g] = role
+        if paths:
+            fresh = _is_fresh_geometry(name)
+            old = MG.own_texture_pins(gf, nodes, keep_bases={MG._tsplit(p_)[0] for p_ in paths}) if fresh else {}
+            colour = {g_ for g_ in paths if is_colour(g_, roles.get(g_))}
+            had = {n_: {MG.norm(p_[5]) for p_ in gf.pins(n_) if p_[7] == "file" or p_[6] == "texture"} for n_ in nodes}
+            log, left = MG.set_textures(gf, nodes, paths, roles=roles, override_links=True)
+            # a node that has just taken the material's colour texture shows it as it is: the look
+            # values the game set for its own texture (overlay, detail, fuzz) go to the shader's
+            # defaults - once; after that they are the user's to set (the panel's Look box)
+            newly = [n_ for n_ in nodes if any(MG.norm(c_) in {MG.norm(p_[5]) for p_ in gf.pins(n_)} and MG.norm(c_) not in had[n_]
+                                               for c_ in colour)]
+            if newly:
+                try:
+                    lines += [f"{name}: " + l for l in MG.look_defaults(gf, newly)]
+                except Exception as e:         # noqa: BLE001
+                    lines.append(f"{name}: look values not set ({e})")
+            if old:
+                cleared = MG.clear_unset(gf, old, set(paths))
+                if cleared:
+                    lines.append(f"{name}: the old model's own maps replaced by the game's neutral ones: " + ", ".join(cleared)[:200])
+            changed = [l for l in log if l.startswith("node")]
+            if changed:
+                lines.append(f"{name}: textures from its material - " + "; ".join(c.split(": ", 1)[0].split(" ", 2)[-1] + " " + c.split(": ", 1)[1] for c in changed)[:240])
+            lines += [l for l in log if not l.startswith("node")]
+            lines += [f"{name}: {os.path.basename(f)} (from its material) fits no slot" for f in left]
+    return lines
+
+
+def after_export(context, snapshot, out_path, operator=None):
+    """Called by the export operators once the .mmb (and any rename) is written."""
+    if not snapshot or not out_path or not os.path.isfile(out_path):
+        return []
+    return update_linked(context, snapshot["path"], snapshot["meshes"], out_path,
+                         report=getattr(operator, "report", None))
+
+
+def on_asset_loaded(context):
+    """A model was loaded. Linked graphs that name it stay linked (an export's _MOD copy of the model
+    is the same model); for another model, the graphs picked for it before are linked again."""
+    try:
+        sw = context.scene.SWOMT
+        gs = _gs(context)
+    except Exception:                          # noqa: BLE001
+        return
+    path = sw.AssetPath
+    if not path or not os.path.isfile(path):
+        return
+    stem = MG.model_stem(path)
+    had = [l.path for l in gs.links]
+    if gs.model != stem:
+        for i in reversed(range(len(gs.links))):
+            if not names_model(gs.links[i].path, stem):
+                gs.links.remove(i)
+        gs.model = stem
+    if not len(gs.links):
+        for p in remembered(stem):
+            link_graph(context, p)
+    if [l.path for l in gs.links] != had:      # (a new set of links: the first one is active)
+        gs.link_index = 0 if len(gs.links) else -1
+    else:
+        gs.link_index = min(max(gs.link_index, 0), len(gs.links) - 1)
+    refresh(context)
+
+
+def prompt_select(context, why=""):
+    """Opens the graph object picker (from a button press in Blender's interface only)."""
+    if getattr(context, "window", None) is None:
+        return False
+    try:
+        bpy.ops.amt.graph_add('INVOKE_DEFAULT', why=why)
+        return True
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] graph objects: {e}")
+        return False
+
+
+def has_links(context):
+    gs = getattr(context.scene, "amt_graph", None)
+    return bool(gs and any(l.enabled for l in gs.links))
+
+
+# ---- the panel's lists ----------------------------------------------------------------------------------
+def refresh(context):
+    """Refills the node list, the active node's fields and pins, and the settings."""
+    global _filling
+    load_shaders()
+    gs = _gs(context)
+    gf = active_graph(context)
+    _filling = True
+    try:
+        keep = gs.nodes[gs.node_index].node_id if 0 <= gs.node_index < len(gs.nodes) else None
+        gs.nodes.clear()
+        gs.look.clear()
+        gs.fields.clear()
+        gs.pins.clear()
+        gs.settings.clear()
+        _mesh_counts.clear()
+        if gf is None:
+            gs.node_index = -1
+            return
+        a = _asset()
+        stems = set()
+        if a is not None:
+            stems.add(MG.model_stem(context.scene.SWOMT.AssetPath))
+        for nid in gf.ids():
+            it = gs.nodes.add()
+            it.node_id = nid
+            it.label = gf.label(nid)
+            it.is_mesh = gf.is_mesh(nid)
+        for nid in gf.nodes_for_model(stems):
+            nm = (MG._sval(gf.node(nid).get("MeshName")) or "").lower()
+            _mesh_counts[nm] = _mesh_counts.get(nm, 0) + 1
+        idx = next((i for i, it in enumerate(gs.nodes) if it.node_id == keep), None)
+        if idx is None:
+            idx = next((i for i, it in enumerate(gs.nodes) if it.is_mesh), 0 if len(gs.nodes) else -1)
+        gs.node_index = idx
+        for name, text, kind in gf.settings():
+            it = gs.settings.add()
+            it.name, it.kind = name, kind
+            it.value = text
+        _fill_node(gs, gf)
+        _fill_look(gs, gf, stems)
+    finally:
+        _filling = False
+
+
+def _fill_look(gs, gf, stems=()):
+    """The Look box: every mesh node's constant shader values, by the shader's names."""
+    gs.look.clear()
+    try:
+        nodes = gf.nodes_for_model(stems) if stems else []
+        for nid in nodes or gf.mesh_nodes():
+            mesh = MG._sval(gf.node(nid).get("MeshName")) or f"node {nid}"
+            for pin, label, text, _vt, _cid, default, shader in MG.look_pins(gf, nid):
+                it = gs.look.add()
+                it.name, it.mesh, it.node_id, it.pin, it.default = label, mesh, nid, pin, default or ""
+                it.shader = shader
+                it.value = text
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] graph objects: look values: {e}")
+
+
+def _fill_node(gs, gf):
+    gs.fields.clear()
+    gs.pins.clear()
+    if not (0 <= gs.node_index < len(gs.nodes)):
+        return
+    nid = gs.nodes[gs.node_index].node_id
+    for name, text, kind in gf.fields(nid):
+        it = gs.fields.add()
+        it.name, it.kind, it.node_id = name, kind, nid
+        it.value = text
+    for pin, pname, src, sp, slabel, text, vt, kind in gf.pins(nid):
+        it = gs.pins.add()
+        it.name, it.pin, it.node_id, it.source, it.source_label = pname, pin, nid, src, slabel
+        it.value_type, it.kind = vt, kind
+        it.value = text
+
+
+def _apply(context, item, target):
+    """An edited row: write it into the graph (or put the old text back and say why)."""
+    global _filling
+    if _filling:
+        return
+    gs = _gs(context)
+    gf = active_graph(context)
+    if gf is None:
+        return
+    try:
+        if target == "setting":
+            gf.set_setting(item.name, item.value)
+        elif target == "pin":
+            gf.set_constant(item.source, item.value)
+        else:
+            gf.set_field(item.node_id, item.name, item.value)
+        gs.message = ""
+    except ValueError as e:
+        gs.message = f"{item.name}: {e}"
+    # show what is stored now (normalised numbers, or the old value after an error)
+    _filling = True
+    try:
+        if target == "setting":
+            item.value = dict((n, t) for n, t, k in gf.settings()).get(item.name, item.value)
+        elif target == "pin":
+            item.value = MG.value_text(gf.node(item.source).get("value"))
+        else:
+            item.value = MG.value_text(gf.node(item.node_id).get(item.name))
+            if 0 <= gs.node_index < len(gs.nodes):
+                gs.nodes[gs.node_index].label = gf.label(item.node_id)
+    finally:
+        _filling = False
+
+
+def _on_field(self, context):
+    _apply(context, self, "field")
+
+
+def _on_pin(self, context):
+    _apply(context, self, "pin")
+
+
+def _on_setting(self, context):
+    _apply(context, self, "setting")
+
+
+def _on_link_index(self, context):
+    if not _filling:
+        refresh(context)
+
+
+def _on_node_index(self, context):
+    global _filling
+    if _filling:
+        return
+    gf = active_graph(context)
+    if gf is not None:
+        _filling = True
+        try:
+            _fill_node(_gs(context), gf)
+        finally:
+            _filling = False
+
+
+# ---- properties ----------------------------------------------------------------------------------------------
+class AMTGraphLink(bpy.types.PropertyGroup):
+    path: bpy.props.StringProperty(name="Graph Object", subtype="FILE_PATH")
+    enabled: bpy.props.BoolProperty(name="Update on Export", default=True,
+                                    description="Keep this graph in step with the model when exporting")
+    status: bpy.props.StringProperty()
+
+
+class AMTGraphNode(bpy.types.PropertyGroup):
+    node_id: bpy.props.IntProperty()
+    label: bpy.props.StringProperty()
+    is_mesh: bpy.props.BoolProperty()
+
+
+class AMTGraphField(bpy.types.PropertyGroup):
+    value: bpy.props.StringProperty(update=_on_field)
+    kind: bpy.props.StringProperty()
+    node_id: bpy.props.IntProperty()
+
+
+class AMTGraphSetting(bpy.types.PropertyGroup):
+    value: bpy.props.StringProperty(update=_on_setting)
+    kind: bpy.props.StringProperty()
+
+
+class AMTGraphPin(bpy.types.PropertyGroup):
+    value: bpy.props.StringProperty(update=_on_pin)
+    kind: bpy.props.StringProperty()
+    node_id: bpy.props.IntProperty()
+    pin: bpy.props.IntProperty()
+    source: bpy.props.IntProperty()
+    source_label: bpy.props.StringProperty()
+    value_type: bpy.props.StringProperty()
+
+
+def _on_look(self, context):
+    """A look value edited in the panel: into the loaded graph (written by Update)."""
+    global _filling
+    if _filling:
+        return
+    gs = _gs(context)
+    gf = active_graph(context)
+    if gf is None:
+        return
+    try:
+        MG.set_look_value(gf, self.node_id, self.pin, self.value)
+        gs.message = ""
+    except ValueError as e:
+        gs.message = f"{self.name}: {e}"
+    _filling = True
+    try:
+        now = {p[0]: p[2] for p in MG.look_pins(gf, self.node_id)}
+        if self.pin in now:
+            self.value = now[self.pin]
+    finally:
+        _filling = False
+
+
+class AMTGraphLook(bpy.types.PropertyGroup):
+    value: bpy.props.StringProperty(update=_on_look, description="This value in the loaded graph object. Update writes it")
+    mesh: bpy.props.StringProperty()
+    node_id: bpy.props.IntProperty()
+    pin: bpy.props.IntProperty()
+    default: bpy.props.StringProperty()
+    shader: bpy.props.StringProperty()
+
+
+class AMTGraphFound(bpy.types.PropertyGroup):
+    path: bpy.props.StringProperty()
+    folder: bpy.props.StringProperty()
+    for_model: bpy.props.BoolProperty()
+
+
+class AMTGraphSettings(bpy.types.PropertyGroup):
+    links: bpy.props.CollectionProperty(type=AMTGraphLink)
+    link_index: bpy.props.IntProperty(default=-1, update=_on_link_index)
+    model: bpy.props.StringProperty(description="The model the linked graphs are for")
+    nodes: bpy.props.CollectionProperty(type=AMTGraphNode)
+    node_index: bpy.props.IntProperty(default=-1, update=_on_node_index)
+    fields: bpy.props.CollectionProperty(type=AMTGraphField)
+    pins: bpy.props.CollectionProperty(type=AMTGraphPin)
+    settings: bpy.props.CollectionProperty(type=AMTGraphSetting)
+    message: bpy.props.StringProperty()
+    expanded: bpy.props.BoolProperty(default=True)
+    found: bpy.props.CollectionProperty(type=AMTGraphFound)
+    found_index: bpy.props.IntProperty(default=-1)
+    found_root: bpy.props.StringProperty()
+    found_note: bpy.props.StringProperty()
+    browse_folder: bpy.props.StringProperty(name="Look in", description="Folder the browser looks in (empty: the game folder the model sits in)")
+    browse_all: bpy.props.BoolProperty(name="All graphs", default=False,
+                                       description="List every graph object under the folder, not only the ones that name the loaded model")
+    browser_open: bpy.props.BoolProperty(default=False)
+    look: bpy.props.CollectionProperty(type=AMTGraphLook)
+    look_open: bpy.props.BoolProperty(default=True, description="Each mesh's shader values in the loaded graph object: colour overlay, detail, fuzz...")
+    more_open: bpy.props.BoolProperty(default=False, description="Find a graph by its model, shader names, and editing the graph by hand")
+    settings_expanded: bpy.props.BoolProperty(default=False)
+    nodes_expanded: bpy.props.BoolProperty(default=True)
+    advanced: bpy.props.BoolProperty(default=False, description="Edit the graph by hand: its settings, nodes, pins and text")
+
+
+# ---- lists -----------------------------------------------------------------------------------------------------------
+class AMT_UL_graph_links(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.prop(item, "enabled", text="")
+        gf = _cache.get(_key(item.path))
+        name = os.path.basename(item.path) or "(no file)"
+        if gf is not None and gf.dirty:
+            name += "  *"
+        row.label(text=name, icon="NODETREE" if not item.status.startswith(("read only", "can't", "not updated"))
+                  else "ERROR")
+
+
+class AMT_UL_graph_nodes(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        layout.label(text=f"{item.node_id}  {item.label}", icon="MESH_DATA" if item.is_mesh else "NODE")
+
+    def filter_items(self, context, data, propname):
+        items = getattr(data, propname)
+        flt = [self.bitflag_filter_item] * len(items)
+        if self.filter_name:
+            f = self.filter_name.lower()
+            flt = [self.bitflag_filter_item if (f in it.label.lower() or f == str(it.node_id)) else 0 for it in items]
+        return flt, []
+
+
+# ---- operators ---------------------------------------------------------------------------------------------------------
+class _GraphOp:
+    @classmethod
+    def poll(cls, context):
+        return active_graph(context) is not None
+
+
+class AMTGraphAdd(bpy.types.Operator):
+    """Load the model's .mgraphobject file(s), binary or SJSON text, by picking them in a file
+    browser. Loading reads them and writes nothing: Update (or an export) writes. Pick several for
+    variants (a, b, _cin...)"""
+    bl_idname = "amt.graph_add"
+    bl_label = "Load .mgraphobject"
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement)
+    filter_glob: bpy.props.StringProperty(default="*.mgraphobject", options={'HIDDEN'})
+    why: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        sw = context.scene.SWOMT
+        stem = MG.model_stem(sw.AssetPath) if sw.AssetPath else ""
+        start = _memory().get("last_dir") or (os.path.dirname(sw.AssetPath) if sw.AssetPath else "")
+        if start and os.path.isdir(start):
+            self.filepath = os.path.join(start, (stem + MG.GRAPH_EXT) if stem else "")
+        if self.why:
+            self.report({'INFO'}, self.why)
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        picked = []
+        if self.files and self.directory:
+            picked = [os.path.join(self.directory, f.name) for f in self.files if f.name]
+        if not picked and self.filepath:
+            picked = [self.filepath]
+        picked = [p for p in picked if os.path.isfile(p) and p.lower().endswith(MG.GRAPH_EXT)]
+        if not picked:
+            self.report({'ERROR'}, "No .mgraphobject selected.")
+            return {'CANCELLED'}
+        sw = context.scene.SWOMT
+        gs = _gs(context)
+        stem = MG.model_stem(sw.AssetPath) if sw.AssetPath else ""
+        if stem:
+            gs.model = stem
+        problems = []
+        unload_all(context, keep=picked)
+        for p in picked:
+            link = link_graph(context, p)
+            name = os.path.basename(p)
+            if link.status:
+                problems.append(f"{name}: {link.status}")
+            elif stem and not names_model(p, stem):
+                try:
+                    named = models_named(graph_file(p))
+                except Exception:              # noqa: BLE001
+                    named = []
+                if not named:
+                    problems.append(f"{name} has no mesh nodes: nothing in it to update")
+                elif made_from_scratch():
+                    problems.append(f"{name} showed {', '.join(named[:3])}: pointed at {stem}.mmb (a model made here)")
+                else:
+                    problems.append(f"{name} doesn't name {stem}.mmb (it names {', '.join(named[:3])})"
+                                    ": linked for editing, but updates won't change it")
+        remember(stem, [l.path for l in gs.links], last_dir=os.path.dirname(picked[0]))
+        refresh(context)
+        msg = f"Loaded {len(picked)} graph object(s). Nothing is written until Update or an export."
+        if problems:
+            self.report({'WARNING'}, (" | ".join(problems) + " | " + msg)[:400])
+        else:
+            self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+# ---- finding graph objects: a browser over the game folders ---------------------------------------------------
+_scan_cache = {}           # (path, mtime, size) -> lower-case bytes digest of the model names it holds
+
+
+def graph_names_model_fast(path, stem):
+    """Whether a graph file mentions '<stem>.mmb' - a plain byte search (binary and text graphs both
+    hold the model path as text), so thousands of files can be gone through quickly."""
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size, stem)
+        hit = _scan_cache.get(key)
+        if hit is None:
+            with open(path, "rb") as fh:
+                data = fh.read().lower()
+            needle = (stem.lower() + ".mmb").encode("utf-8", "ignore")
+            hit = _scan_cache[key] = needle in data
+        return hit
+    except OSError:
+        return False
+
+
+def browse_root(context):
+    """Where the browser looks: the folder the user set, else the game folder the model sits in
+    (the one holding blue/, dlc1/...), else the model's own folder."""
+    gs = _gs(context)
+    if gs.browse_folder and os.path.isdir(bpy.path.abspath(gs.browse_folder)):
+        return bpy.path.abspath(gs.browse_folder)
+    src = context.scene.SWOMT.AssetPath
+    if src:
+        g = MG.game_path(src)
+        ap = os.path.abspath(src).replace("\\", "/")
+        if g and ap.lower().endswith(g.lower()):
+            root = ap[:len(ap) - len(g)].rstrip("/")
+            if os.path.isdir(root):
+                return root
+        return os.path.dirname(src)
+    return ""
+
+
+def scan_graphs(context):
+    """Fills the browser's list from the files under the browse folder. -> (listed, looked at)."""
+    gs = _gs(context)
+    root = browse_root(context)
+    src = context.scene.SWOMT.AssetPath
+    stem = MG.strip_mod(MG.model_stem(src)) if src else ""
+    gs.found.clear()
+    gs.found_index = -1
+    rows, seen = [], 0
+    if root:
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if not d.startswith(".")]
+            for f in fn:
+                if not f.lower().endswith(MG.GRAPH_EXT):
+                    continue
+                seen += 1
+                full = os.path.join(dp, f)
+                match = bool(stem) and graph_names_model_fast(full, stem)
+                if match or gs.browse_all or not stem:
+                    rows.append((not match, f.lower(), full, match))
+    rows.sort()
+    for _nm, _f, full, match in rows[:5000]:
+        it = gs.found.add()
+        it.name = os.path.basename(full)
+        it.path = full
+        it.folder = os.path.relpath(os.path.dirname(full), root).replace("\\", "/")
+        it.for_model = match
+    gs.found_root = root
+    gs.found_note = (f"{len(gs.found)} of {seen} graph object(s)" + (f" name {stem}.mmb" if stem and not gs.browse_all else " listed")
+                     + (" (first 5000 shown)" if len(rows) > 5000 else "")) if root else "Import a model or choose a folder first"
+    if len(gs.found):
+        gs.found_index = 0
+    return len(gs.found), seen
+
+
+class AMT_UL_graph_found(bpy.types.UIList):
+    bl_idname = "AMT_UL_graph_found"
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        row.label(text=item.name, icon="CHECKMARK" if item.for_model else "FILE")
+        sub = row.row()
+        sub.enabled = False
+        sub.label(text=item.folder)
+
+
+class AMTGraphScan(bpy.types.Operator):
+    """Look through the game folder for graph objects: the ones that name the loaded model (or all of them)"""
+    bl_idname = "amt.graph_scan"
+    bl_label = "Find Graph Objects"
+
+    def execute(self, context):
+        n, seen = scan_graphs(context)
+        gs = _gs(context)
+        self.report({'INFO'} if n else {'WARNING'}, gs.found_note + (f" under {gs.found_root}" if gs.found_root else ""))
+        return {'FINISHED'}
+
+
+class AMTGraphBrowseFolder(bpy.types.Operator):
+    """Choose the folder the browser looks in (the game folder holding blue/, dlc1/... is the default)"""
+    bl_idname = "amt.graph_browse_folder"
+    bl_label = "Folder to Look In"
+
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+
+    def invoke(self, context, event):
+        root = browse_root(context)
+        if root:
+            self.directory = root
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        _gs(context).browse_folder = self.directory
+        scan_graphs(context)
+        return {'FINISHED'}
+
+
+class AMTGraphLoadFound(bpy.types.Operator):
+    """Load the graph object selected in the browser. It is read, not written: Update (or an export) writes"""
+    bl_idname = "amt.graph_load_found"
+    bl_label = "Load Selected"
+
+    @classmethod
+    def poll(cls, context):
+        gs = _gs(context)
+        return 0 <= gs.found_index < len(gs.found)
+
+    def execute(self, context):
+        gs = _gs(context)
+        it = gs.found[gs.found_index]
+        if not os.path.isfile(it.path):
+            self.report({'ERROR'}, f"{it.name} is no longer there")
+            return {'CANCELLED'}
+        sw = context.scene.SWOMT
+        stem = MG.model_stem(sw.AssetPath) if sw.AssetPath else ""
+        if stem:
+            gs.model = stem
+        unload_all(context, keep=[it.path])
+        link = link_graph(context, it.path)
+        remember(stem, [l.path for l in gs.links], last_dir=os.path.dirname(it.path))
+        refresh(context)
+        if link.status and link.status.startswith(("can't", "read only", "not")):
+            self.report({'WARNING'}, f"{it.name}: {link.status}")
+        else:
+            self.report({'INFO'}, f"Loaded {it.name}. Nothing is written until Update or an export.")
+        return {'FINISHED'}
+
+
+class AMTGraphUnlink(bpy.types.Operator):
+    """Stop updating this graph object (the file is left as it is)"""
+    bl_idname = "amt.graph_unlink"
+    bl_label = "Unlink Graph Object"
+
+    @classmethod
+    def poll(cls, context):
+        return active_link(context) is not None
+
+    def execute(self, context):
+        gs = _gs(context)
+        gf = _cache.get(_key(gs.links[gs.link_index].path))
+        if gf is not None and gf.dirty:
+            self.report({'WARNING'}, "Its unsaved edits were dropped.")
+        _cache.pop(_key(gs.links[gs.link_index].path), None)
+        gs.links.remove(gs.link_index)
+        gs.link_index = min(gs.link_index, len(gs.links) - 1)
+        _remember_links(context)
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphReload(_GraphOp, bpy.types.Operator):
+    """Read the graph object from its file again (drops unsaved edits)"""
+    bl_idname = "amt.graph_reload"
+    bl_label = "Reload"
+
+    def execute(self, context):
+        link = active_link(context)
+        try:
+            gf = graph_file(link.path, reload=True)
+            link.status = _status(gf)
+        except Exception as e:                 # noqa: BLE001
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphSave(_GraphOp, bpy.types.Operator):
+    """Write the graph as a .mgraphobject holding SJSON text: over a text graph, else a _MOD copy
+    next to the binary one (or in its place with 'Overwrite existing file', a .bak kept)"""
+    bl_idname = "amt.graph_save"
+    bl_label = "Save SJSON"
+
+    def execute(self, context):
+        link = active_link(context)
+        gf = active_graph(context)
+        try:
+            out = gf.save(overwrite=context.scene.SWOMT.overwrite_existing)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _saved(link, gf, out)
+        link.status = "saved"
+        _remember_links(context)
+        warns = [m for lvl, m in gf.check() if lvl == "warn"]
+        _say([f"Saved {os.path.basename(out)}"] + [f"warning: {w}" for w in warns[:6]])
+        refresh(context)
+        self.report({'INFO'}, f"Saved {os.path.basename(out)}" + (f" ({len(warns)} warning(s))" if warns else ""))
+        return {'FINISHED'}
+
+
+class AMTGraphCheck(_GraphOp, bpy.types.Operator):
+    """Check the graph for anything that would break it, or that the game's own graphs never do"""
+    bl_idname = "amt.graph_check"
+    bl_label = "Check Graph"
+
+    def execute(self, context):
+        res = active_graph(context).check()
+        _say([f"{lvl}: {m}" for lvl, m in res] or ["No problems found."])
+        errs = sum(1 for lvl, _m in res if lvl == "error")
+        self.report({'ERROR'} if errs else {'INFO'}, f"{errs} error(s), {len(res) - errs} warning(s)")
+        return {'FINISHED'}
+
+
+def made_from_scratch(path=None):
+    """Whether the loaded model was built by this tool from the scene (every mesh with geometry is
+    one it made) rather than being a game model. Only then is a graph that shows another model
+    pointed at this one."""
+    try:
+        from . import scene_sync
+        a = _asset()
+        if a is None:
+            return False
+        made = scene_sync.created_meshes(a)
+        live = [m.name for m in a.meshes if not (m.zeroed_out_in_session or m.zeroed_out_in_mmb)]
+        return bool(made) and bool(live) and all(n in made for n in live)
+    except Exception:                          # noqa: BLE001
+        return False
+
+
+def update_now(context, report=None):
+    """Updates every enabled linked graph from the model file as it is now (compared with the
+    original it was made from) and writes them. -> lines, or None when no model is loaded."""
+    path = context.scene.SWOMT.AssetPath
+    if not path or not os.path.isfile(path):
+        return None
+    stem, ext = os.path.splitext(path)
+    base = os.path.join(os.path.dirname(path), MG.strip_mod(os.path.basename(stem)) + ext)
+    was_path = base if os.path.isfile(base) else path
+    was = model_state(was_path)
+    return update_linked(context, was_path, was, path, report=report)
+
+
+class AMTGraphSync(_GraphOp, bpy.types.Operator):
+    """Update the loaded .mgraphobject file(s) from the model now and WRITE them to disk (the replaced
+    file is kept as .bak): model and mesh names, bounds, nodes for added and removed meshes, textures
+    from the materials. (This also happens by itself on every export)"""
+    bl_idname = "amt.graph_sync"
+    bl_label = "Update .mgraphobject Now"
+
+    def execute(self, context):
+        try:
+            lines = update_now(context, report=self.report)
+        except Exception as e:                 # noqa: BLE001
+            self.report({'ERROR'}, f"Couldn't read the model: {e}")
+            return {'CANCELLED'}
+        if lines is None:
+            self.report({'ERROR'}, "Load or export a model first.")
+            return {'CANCELLED'}
+        if not lines:
+            self.report({'INFO'}, "No linked graph object to update.")
+        return {'FINISHED'}
+
+
+class AMTGraphNodeDuplicate(_GraphOp, bpy.types.Operator):
+    """Copy the selected node (with copies of the constants feeding it)"""
+    bl_idname = "amt.graph_node_duplicate"
+    bl_label = "Duplicate Node"
+
+    def execute(self, context):
+        gs = _gs(context)
+        gf = active_graph(context)
+        if not (0 <= gs.node_index < len(gs.nodes)):
+            return {'CANCELLED'}
+        old = gs.nodes[gs.node_index].node_id
+        try:
+            new = gf.duplicate(old)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        refresh(context)
+        _select(gs, new)
+        _say([f"Node {new}: copy of node {old}"])
+        return {'FINISHED'}
+
+
+class AMTGraphNodeRemove(_GraphOp, bpy.types.Operator):
+    """Remove the selected node, its connections, and constants only it used"""
+    bl_idname = "amt.graph_node_remove"
+    bl_label = "Remove Node"
+
+    def execute(self, context):
+        gs = _gs(context)
+        gf = active_graph(context)
+        if not (0 <= gs.node_index < len(gs.nodes)):
+            return {'CANCELLED'}
+        nid = gs.nodes[gs.node_index].node_id
+        try:
+            gone = gf.remove(nid)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _say([f"Removed node {nid}" + (f" and constant(s) {gone[1:]}" if len(gone) > 1 else "")])
+        refresh(context)
+        return {'FINISHED'}
+
+
+def _select(gs, nid):
+    for i, it in enumerate(gs.nodes):
+        if it.node_id == nid:
+            gs.node_index = i
+            return True
+    return False
+
+
+class AMTGraphNodeSelect(_GraphOp, bpy.types.Operator):
+    """Select this node in the list"""
+    bl_idname = "amt.graph_node_select"
+    bl_label = "Go to Node"
+
+    node_id: bpy.props.IntProperty()
+
+    def execute(self, context):
+        if not _select(_gs(context), self.node_id):
+            self.report({'WARNING'}, f"Node {self.node_id} is not in this graph's top level.")
+        return {'FINISHED'}
+
+
+class AMTGraphUnwire(_GraphOp, bpy.types.Operator):
+    """Disconnect this pin (a constant left feeding nothing is removed)"""
+    bl_idname = "amt.graph_unwire"
+    bl_label = "Disconnect Pin"
+
+    node_id: bpy.props.IntProperty()
+    pin: bpy.props.IntProperty()
+
+    def execute(self, context):
+        try:
+            active_graph(context).unwire(self.node_id, self.pin)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _say([f"Node {self.node_id}: pin {self.pin} disconnected"])
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphLookSave(_GraphOp, bpy.types.Operator):
+    """Keep this mesh's values as the defaults for its shader: every mesh with this shader gets them when it first takes your texture, and from its Defaults button"""
+    bl_idname = "amt.graph_look_save"
+    bl_label = "Save For Shader"
+
+    node_id: bpy.props.IntProperty()
+    forget: bpy.props.BoolProperty(default=False)
+
+    def execute(self, context):
+        pins = MG.look_pins(active_graph(context), self.node_id)
+        if not pins:
+            self.report({'ERROR'}, "This mesh's shader wasn't found.")
+            return {'CANCELLED'}
+        shader = pins[0][6]
+        if self.forget:
+            save_shader_look(shader, None)
+            _say([f"{shader}: saved look forgotten"])
+        else:
+            save_shader_look(shader, {label: text for _p, label, text, *_r in pins})
+            _say([f"{shader}: these {len(pins)} values are now its defaults"])
+        return {'FINISHED'}
+
+
+class AMTGraphLookDefaults(_GraphOp, bpy.types.Operator):
+    """Set this mesh's look to the defaults: what you saved for its shader, or else no colour overlay, no detail, no fuzz. Update writes it"""
+    bl_idname = "amt.graph_look_defaults"
+    bl_label = "Shader Defaults"
+
+    node_id: bpy.props.IntProperty()
+
+    def execute(self, context):
+        lines = MG.look_defaults(active_graph(context), [self.node_id])
+        _say(lines or [f"Node {self.node_id}: already at the defaults"])
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphWire(_GraphOp, bpy.types.Operator):
+    """Feed a pin of the selected node from a new constant (replaces what feeds it now)"""
+    bl_idname = "amt.graph_wire"
+    bl_label = "Wire a Constant"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    pin: bpy.props.IntProperty(name="Pin", default=0, min=0,
+                               description="The pin's number (shader pins are 9000 and up: 9101 is usually the first texture)")
+    value_type: bpy.props.EnumProperty(name="Type", items=[(v, v, "") for v in MG.VALUE_TYPES], default="bool")
+    value: bpy.props.StringProperty(name="Value", default="true")
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=420)
+
+    def execute(self, context):
+        gs = _gs(context)
+        gf = active_graph(context)
+        if not (0 <= gs.node_index < len(gs.nodes)):
+            return {'CANCELLED'}
+        nid = gs.nodes[gs.node_index].node_id
+        try:
+            cid = gf.wire_constant(nid, self.pin, self.value_type, self.value)
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _say([f"Node {nid}: pin {self.pin} fed by new constant {cid} ({self.value_type} {self.value})"])
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphAddMeshNode(_GraphOp, bpy.types.Operator):
+    """Show this mesh in the graph: a copy of the node of another mesh of the model, with its own
+    constants, renamed to this mesh and its bounds moved to fit it"""
+    bl_idname = "amt.graph_add_mesh_node"
+    bl_label = "Add to Graph"
+
+    mesh_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        a = _asset()
+        gf = active_graph(context)
+        path = context.scene.SWOMT.AssetPath
+        if a is None or not (0 <= self.mesh_index < len(a.meshes)):
+            return {'CANCELLED'}
+        mesh = a.meshes[self.mesh_index]
+        stems = {MG.model_stem(path), MG.strip_mod(MG.model_stem(path))}
+        try:
+            new = MG.restore_mesh_nodes(gf, original_of(active_link(context).path), stems, mesh.name)
+            if new:                            # (it had nodes in the game's graph: those, as they were)
+                msg = f"node{'s' if len(new) > 1 else ''} {', '.join(map(str, new))}: {mesh.name}, put back from the original graph"
+            else:
+                state = model_state(path)
+                bounds = {n: b for n, b in state}
+                new, msg = MG.add_mesh_node(gf, stems, mesh.name, bounds.get(mesh.name))
+        except (ValueError, OSError) as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        refresh(context)
+        _select(_gs(context), new[0])
+        _say([msg])
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class AMTGraphRemoveMeshNodes(_GraphOp, bpy.types.Operator):
+    """Stop the graph showing this mesh: remove every node of it (and constants only they used)"""
+    bl_idname = "amt.graph_remove_mesh_nodes"
+    bl_label = "Remove from Graph"
+
+    mesh_index: bpy.props.IntProperty()
+
+    def execute(self, context):
+        a = _asset()
+        gf = active_graph(context)
+        if a is None or not (0 <= self.mesh_index < len(a.meshes)):
+            return {'CANCELLED'}
+        name = a.meshes[self.mesh_index].name
+        stems = {MG.model_stem(context.scene.SWOMT.AssetPath)}
+        nodes = [i for i in gf.nodes_for_model(stems) if MG._sval(gf.node(i).get("MeshName")) == name]
+        for nid in nodes:
+            gf.remove(nid)
+        _say([f"Removed node(s) {nodes} of {name}"])
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphShaders(bpy.types.Operator):
+    """Point the tool at the game's .mshader files (pick files, or a folder to search). Optional:
+    shader pins then show their names, and textures can fill slots that have none yet. Remembered"""
+    bl_idname = "amt.graph_shaders"
+    bl_label = "Shaders..."
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement)
+    filter_glob: bpy.props.StringProperty(default="*.mshader", options={'HIDDEN'})
+
+    def invoke(self, context, event):
+        src = _memory().get("shaders") or []
+        start = next((os.path.dirname(p) if os.path.isfile(p) else p for p in src if os.path.exists(p)), "")
+        if start:
+            self.directory = start
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        picked = [os.path.join(self.directory, f.name) for f in self.files if f.name] if self.directory else []
+        picked = [p for p in picked if os.path.isfile(p) and p.lower().endswith(".mshader")]
+        if not picked and self.directory and os.path.isdir(self.directory):
+            picked = [self.directory.rstrip("/\\") or self.directory]
+        if not picked:
+            self.report({'ERROR'}, "Pick .mshader files, or open a folder of them and press the button.")
+            return {'CANCELLED'}
+        n = MG.SHADERS.set(picked)
+        remember(None, [], shaders=picked)
+        refresh(context)
+        missing = []
+        gf = active_graph(context)
+        if gf is not None:
+            missing = MG.missing_shaders(gf, gf.mesh_nodes())
+        self.report({'WARNING'} if not n or missing else {'INFO'},
+                    f"{n} shader file(s) found." + (f" Not among them: {', '.join(missing[:6])}" if missing else ""))
+        return {'FINISHED'}
+
+
+class AMTGraphShadersClear(bpy.types.Operator):
+    """Forget the shader files"""
+    bl_idname = "amt.graph_shaders_clear"
+    bl_label = "Forget Shaders"
+
+    def execute(self, context):
+        MG.SHADERS.set([])
+        remember(None, [], shaders=[])
+        refresh(context)
+        return {'FINISHED'}
+
+
+class AMTGraphTextures(bpy.types.Operator):
+    """Pick this mesh's textures (.dds or .png): each goes in the right slot of the mesh's nodes in
+    every linked graph - by the end of its name (_d colour, _n normal, _m material...) against the
+    texture the slot has now, or the slot's name in the shader. Files under a game folder path
+    (.../blue/...) are used from there; others are copied next to the model"""
+    bl_idname = "amt.graph_textures"
+    bl_label = "Textures..."
+
+    mesh_index: bpy.props.IntProperty(options={'HIDDEN'})
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement)
+    filter_glob: bpy.props.StringProperty(default="*.dds;*.png", options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return has_links(context)
+
+    def invoke(self, context, event):
+        start = _memory().get("last_texture_dir")
+        if start and os.path.isdir(start):
+            self.directory = start
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        a = _asset()
+        if a is None or not (0 <= self.mesh_index < len(a.meshes)):
+            return {'CANCELLED'}
+        picked = [os.path.join(self.directory, f.name) for f in self.files if f.name] if self.directory else []
+        if not picked and self.filepath:
+            picked = [self.filepath]
+        picked = [p for p in picked if os.path.isfile(p) and p.lower().endswith((".dds", ".png"))]
+        if not picked:
+            self.report({'ERROR'}, "No .dds or .png selected.")
+            return {'CANCELLED'}
+        remember(None, [], last_texture_dir=os.path.dirname(picked[0]))
+        lines, bad = apply_textures(context, a.meshes[self.mesh_index].name, picked)
+        _say(lines)
+        refresh(context)
+        self.report({'WARNING'} if bad else {'INFO'}, " | ".join(lines)[:400] or "Nothing changed.")
+        return {'FINISHED'}
+
+
+def apply_textures(context, mesh_name, picked):
+    """Puts picked texture files into the slots of a mesh's nodes in every enabled linked graph and
+    saves those graphs. -> (lines, something went wrong)."""
+    load_shaders()
+    sw = context.scene.SWOMT
+    gs = _gs(context)
+    stems = {MG.model_stem(sw.AssetPath), MG.strip_mod(MG.model_stem(sw.AssetPath))}
+    lines = []
+    bad = False
+    for link in gs.links:
+        if not link.enabled or not os.path.isfile(link.path):
+            continue
+        name = os.path.basename(link.path)
+        try:
+            gf = graph_file(link.path)
+            nodes = mesh_nodes_of(gf, mesh_name, stems)
+            if not nodes:
+                continue
+            paths = {}
+            for p in picked:
+                if not p.lower().endswith(".dds"):
+                    d = game_image(p, os.path.dirname(p) if MG.game_path(p, link.path) else os.path.dirname(sw.AssetPath),
+                                   is_colour(p))
+                    if d is None:
+                        lines.append(f"couldn't make a game copy of {os.path.basename(p)}: skipped")
+                        bad = True
+                        continue
+                    p = d
+                g = MG.game_path(p, link.path) or _place_beside_model(p, sw.AssetPath, gf, nodes, lines, mesh_name)
+                if g is None:
+                    bad = True
+                else:
+                    paths[g] = p
+            if not paths:
+                continue
+            log, left = MG.set_textures(gf, nodes, list(paths), override_links=True)
+            for f in left:
+                lines.append(f"{name}: {os.path.basename(f)} matched no slot of {mesh_name}")
+                bad = True
+            if gf.dirty:
+                out = gf.save(overwrite=sw.overwrite_existing)
+                _saved(link, gf, out)
+                link.status = "textures set"
+                lines.append(f"{name} -> {os.path.basename(out)}: " + "; ".join(l for l in log if l.startswith("node"))[:300])
+            lines += [l for l in log if not l.startswith("node")]
+        except Exception as e:                 # noqa: BLE001
+            link.status = f"not updated: {e}"
+            lines.append(f"{name}: not updated - {e}")
+            bad = True
+    if not lines:
+        lines = [f"No linked graph shows {mesh_name}."]
+        bad = True
+    return list(dict.fromkeys(lines)), bad
+
+
+def _text_name(path):
+    return os.path.basename(path) + " (SJSON)"
+
+
+class AMTGraphEditText(_GraphOp, bpy.types.Operator):
+    """Open the whole graph as SJSON text in Blender's text editor (Apply Text writes it back)"""
+    bl_idname = "amt.graph_edit_text"
+    bl_label = "Edit as Text"
+
+    def execute(self, context):
+        link = active_link(context)
+        gf = active_graph(context)
+        name = _text_name(link.path)
+        txt = bpy.data.texts.get(name) or bpy.data.texts.new(name)
+        txt.from_string(gf.text())
+        shown = False
+        for area in getattr(context.screen, "areas", []):
+            if area.type == 'TEXT_EDITOR':
+                area.spaces.active.text = txt
+                shown = True
+                break
+        self.report({'INFO'}, f"'{name}' is in the text editor" + ("" if shown else
+                    " (open a Text Editor area to see it)") + "; Apply Text writes it back.")
+        return {'FINISHED'}
+
+
+class AMTGraphApplyText(_GraphOp, bpy.types.Operator):
+    """Replace the graph with the edited text (checked first; Save Graph writes the file)"""
+    bl_idname = "amt.graph_apply_text"
+    bl_label = "Apply Text"
+
+    @classmethod
+    def poll(cls, context):
+        link = active_link(context)
+        return link is not None and bpy.data.texts.get(_text_name(link.path)) is not None
+
+    def execute(self, context):
+        link = active_link(context)
+        gf = active_graph(context)
+        txt = bpy.data.texts.get(_text_name(link.path))
+        try:
+            gf.set_text(txt.as_string())
+        except ValueError as e:
+            self.report({'ERROR'}, str(e)[:300])
+            return {'CANCELLED'}
+        errs = [m for lvl, m in gf.check() if lvl == "error"]
+        _say(["Text applied."] + [f"error: {m}" for m in errs[:8]])
+        refresh(context)
+        self.report({'WARNING'} if errs else {'INFO'},
+                    f"Applied, but {len(errs)} error(s) must be fixed before saving" if errs else "Text applied.")
+        return {'FINISHED'}
+
+
+# ---- panel ----------------------------------------------------------------------------------------------------------------
+def draw_graph_section(lay, context):
+    """The graph object part of the AFoP panel: load one, press Update. Everything else is under More."""
+    gs = _gs(context)
+    load_shaders()
+    link = active_link(context)
+    gf = active_graph(context) if link is not None else None
+
+    row = lay.row(align=True)
+    row.scale_y = 1.3
+    row.operator("amt.graph_add", text="Load .mgraphobject..." if link is None else "Load another...", icon="FILEBROWSER")
+    if link is not None:
+        row.operator("amt.graph_unlink", text="", icon="X")
+    if link is None:
+        lay.label(text="No graph object loaded.", icon="INFO")
+    else:
+        for l in gs.links:
+            lay.label(text=os.path.basename(l.path), icon="NODETREE")
+        if link.status and link.status.startswith(("read only", "can't", "not")):
+            lay.label(text=link.status, icon="ERROR")
+    row = lay.row(align=True)
+    row.scale_y = 1.3
+    row.enabled = link is not None and gf is not None
+    row.operator("amt.graph_sync", text="Update", icon="FILE_TICK")
+    if gs.message:
+        lay.label(text=gs.message, icon="ERROR")
+    elif link is not None and _last_log:
+        lay.label(text=_last_log[-1][:110], icon="CHECKMARK")
+
+    # each mesh's look: its shader values in the graph
+    if link is not None and gf is not None:
+        lb = lay.box()
+        r = lb.row()
+        r.prop(gs, "look_open", text="", icon='TRIA_DOWN' if gs.look_open else 'TRIA_RIGHT', emboss=False)
+        r.label(text="Look (shader values per mesh)", icon="SHADING_RENDERED")
+        if gs.look_open:
+            if not len(gs.look):
+                miss = MG.missing_shaders(gf, gf.mesh_nodes())
+                lb.label(text=("Shader not found: " + ", ".join(miss[:2])) if miss else "No values to set.", icon="INFO")
+            last = None
+            col = None
+            for it in gs.look:
+                if it.node_id != last:
+                    last = it.node_id
+                    mbx = lb.box()
+                    mbx.label(text=it.mesh[-44:], icon="MESH_DATA")
+                    saved = it.shader in MG.SHADER_LOOK
+                    mbx.label(text=it.shader + (" (your defaults saved)" if saved else ""), icon="SHADING_TEXTURE")
+                    r = mbx.row(align=True)
+                    r.operator("amt.graph_look_defaults", text="Defaults", icon="LOOP_BACK").node_id = it.node_id
+                    op = r.operator("amt.graph_look_save", text="Save for shader", icon="FILE_TICK")
+                    op.node_id, op.forget = it.node_id, False
+                    if saved:
+                        op = r.operator("amt.graph_look_save", text="", icon="X")
+                        op.node_id, op.forget = it.node_id, True
+                    col = mbx.column(align=True)
+                r = col.row(align=True)
+                r.prop(it, "value", text=it.name)
+            if gf.dirty:
+                lb.label(text="Changed: Update writes it to the file.", icon="INFO")
+
+    # everything else
+    mb = lay.box()
+    r = mb.row()
+    r.prop(gs, "more_open", text="", icon='TRIA_DOWN' if gs.more_open else 'TRIA_RIGHT', emboss=False)
+    r.label(text="More")
+    if not gs.more_open:
+        return
+    lay = mb
+    try:
+        lay.prop(context.scene.SWOMT, "textures_to_dds")
+        lay.prop(context.scene.SWOMT, "texture_brightness")
+    except Exception:                          # noqa: BLE001
+        pass
+
+    # find a graph by the model it names
+    fb = lay.box()
+    r = fb.row()
+    r.prop(gs, "browser_open", text="", icon='TRIA_DOWN' if gs.browser_open else 'TRIA_RIGHT', emboss=False)
+    r.label(text="Find the model's graph objects", icon="VIEWZOOM")
+    if gs.browser_open:
+        root = browse_root(context)
+        r = fb.row(align=True)
+        r.label(text=("Looking in: " + (root if len(root) < 46 else "..." + root[-43:])) if root else "No folder yet: import a model, or choose one")
+        r.operator("amt.graph_browse_folder", text="", icon="FILE_FOLDER")
+        r = fb.row(align=True)
+        r.operator("amt.graph_scan", text="Find", icon="VIEWZOOM")
+        r.prop(gs, "browse_all", toggle=True)
+        if gs.found_note:
+            fb.label(text=gs.found_note, icon="INFO")
+        if len(gs.found):
+            fb.template_list("AMT_UL_graph_found", "", gs, "found", gs, "found_index", rows=5)
+            fb.operator("amt.graph_load_found", text="Load selected", icon="IMPORT")
+    if link is None or gf is None:
+        return
+
+    # shader names (optional) and what the last update did
+    row = lay.row(align=True)
+    n = len(MG.SHADERS)
+    row.operator("amt.graph_shaders", text=f"Shaders ({n} found)" if n else "Shaders... (optional)", icon="SHADING_TEXTURE")
+    if n:
+        row.operator("amt.graph_shaders_clear", text="", icon="X")
+        miss = MG.missing_shaders(gf, gf.mesh_nodes())
+        if miss:
+            lay.label(text="Not found: " + ", ".join(miss[:4]) + (" ..." if len(miss) > 4 else ""), icon="ERROR")
+    if _last_log:
+        box = lay.box()
+        box.label(text="Last change", icon="INFO")
+        for line in _last_log[-8:]:
+            box.label(text=line[:120])
+
+        # advanced: editing by hand
+        box = lay.box()
+        r = box.row()
+        r.prop(gs, "advanced", text="", icon='TRIA_DOWN' if gs.advanced else 'TRIA_RIGHT', emboss=False)
+        r.label(text="Advanced editing" + ("  (unsaved changes)" if gf.dirty else ""))
+        if not gs.advanced:
+            return
+        row = box.row(align=True)
+        row.operator("amt.graph_save", text="Save" + (" *" if gf.dirty else ""), icon="FILE_TICK")
+        row.operator("amt.graph_reload", text="", icon="FILE_REFRESH")
+        row.operator("amt.graph_check", text="", icon="CHECKMARK")
+        row = box.row(align=True)
+        row.operator("amt.graph_edit_text", icon="TEXT")
+        row.operator("amt.graph_apply_text", icon="IMPORT")
+
+        # the graph's own settings
+        sb = box.box()
+        r = sb.row()
+        r.prop(gs, "settings_expanded", text="", icon='TRIA_DOWN' if gs.settings_expanded else 'TRIA_RIGHT', emboss=False)
+        r.label(text="Graph Settings")
+        if gs.settings_expanded:
+            col = sb.column(align=True)
+            for it in gs.settings:
+                rr = col.row(align=True)
+                if it.kind in _FIELD_KINDS_EDITABLE:
+                    rr.prop(it, "value", text=it.name)
+                else:
+                    rr.label(text=f"{it.name}: {it.value}  (edit as text)")
+
+        # nodes
+        nb = box.box()
+        r = nb.row()
+        r.prop(gs, "nodes_expanded", text="", icon='TRIA_DOWN' if gs.nodes_expanded else 'TRIA_RIGHT', emboss=False)
+        r.label(text=f"Nodes ({len(gs.nodes)})")
+        if not gs.nodes_expanded:
+            return
+        nb.template_list("AMT_UL_graph_nodes", "", gs, "nodes", gs, "node_index", rows=5)
+        if not (0 <= gs.node_index < len(gs.nodes)):
+            return
+        node = gs.nodes[gs.node_index]
+        r = nb.row(align=True)
+        r.operator("amt.graph_node_duplicate", icon="DUPLICATE")
+        r.operator("amt.graph_node_remove", icon="X")
+        r.operator("amt.graph_wire", icon="LINKED")
+        col = nb.column(align=True)
+        col.label(text=f"Node {node.node_id}: {gf.type(node.node_id)}", icon="NODE")
+        for i, it in enumerate(gs.fields):
+            rr = col.row(align=True)
+            if it.kind in _FIELD_KINDS_EDITABLE:
+                rr.prop(it, "value", text=it.name)
+            else:
+                rr.label(text=f"{it.name}: {it.value}  (edit as text)")
+        if len(gs.pins):
+            col.separator()
+            col.label(text="Inputs", icon="FORWARD")
+            for i, it in enumerate(gs.pins):
+                rr = col.row(align=True)
+                if it.kind == "link":
+                    rr.label(text=f"{it.pin}  {it.name}")
+                    op = rr.operator("amt.graph_node_select", text=it.source_label[:40], icon="RIGHTARROW_THIN")
+                    op.node_id = it.source
+                else:
+                    rr.prop(it, "value", text=f"{it.pin}  {it.name} ({it.value_type})")
+                op = rr.operator("amt.graph_unwire", text="", icon="UNLINKED")
+                op.node_id, op.pin = it.node_id, it.pin
+
+
+class AMT_PT_graph_objects:
+    """(not a panel any more: the graph objects part is drawn inside the one AFoP panel)"""
+    @staticmethod
+    def draw(self, context):
+        draw_graph_section(self.layout, context)
+
+
+def draw_mesh_status(layout, mesh_index, mesh):
+    """In a mesh's row of the main panel: how many nodes of the active graph show it, with a
+    button to add or remove them."""
+    if bpy.context.scene.amt_graph.link_index < 0 or not len(bpy.context.scene.amt_graph.links):
+        return
+    n = _mesh_counts.get(mesh.name.lower(), 0)
+    if n:
+        op = layout.operator("amt.graph_remove_mesh_nodes", text=str(n), icon="NODETREE")
+        op.mesh_index = mesh_index
+        op = layout.operator("amt.graph_textures", text="", icon="TEXTURE")
+    else:
+        op = layout.operator("amt.graph_add_mesh_node", text="", icon="ADD")
+    op.mesh_index = mesh_index
+
+
+classes = (AMTGraphLink, AMTGraphNode, AMTGraphField, AMTGraphSetting, AMTGraphPin, AMTGraphLook, AMTGraphFound, AMTGraphSettings,
+           AMTGraphLookDefaults, AMTGraphLookSave,
+           AMT_UL_graph_links, AMT_UL_graph_nodes, AMT_UL_graph_found,
+           AMTGraphScan, AMTGraphBrowseFolder, AMTGraphLoadFound,
+           AMTGraphAdd, AMTGraphUnlink, AMTGraphReload, AMTGraphSave, AMTGraphCheck, AMTGraphSync,
+           AMTGraphNodeDuplicate, AMTGraphNodeRemove, AMTGraphNodeSelect, AMTGraphUnwire, AMTGraphWire,
+           AMTGraphAddMeshNode, AMTGraphRemoveMeshNodes, AMTGraphShaders, AMTGraphShadersClear, AMTGraphTextures,
+           AMTGraphEditText, AMTGraphApplyText)
+
+
+def register():
+    for c in classes:
+        bpy.utils.register_class(c)
+    bpy.types.Scene.amt_graph = bpy.props.PointerProperty(type=AMTGraphSettings)
+
+
+def unregister():
+    del bpy.types.Scene.amt_graph
+    for c in reversed(classes):
+        bpy.utils.unregister_class(c)
+    _cache.clear()
+    _originals.clear()

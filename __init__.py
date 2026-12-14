@@ -3,9 +3,9 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 1, 50),
+    "version": (0, 2, 0),
     "blender": (5, 0, 0),
-    "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11, 12, 13, 14, 15, 16, 17.",
+    "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
     }
 
@@ -35,13 +35,26 @@ import copy
 import operator
 
 # Auto-update
-_RAW_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/fullExport/__init__.py"
-_LOD_CFG_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/fullExport/lod_presets.cfg"
+_RAW_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/master/__init__.py"
+_LOD_CFG_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/master/lod_presets.cfg"
 _LOD_CFG_FILENAME = "lod_presets.cfg"
-_MMB_JSON_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/fullExport/mmb_lod_presets.json"
+_MMB_JSON_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/master/mmb_lod_presets.json"
 _MMB_JSON_FILENAME = "mmb_lod_presets.json"
+_MCLOTH_PY_URL = "https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/master/mcloth.py"
+_MCLOTH_PY_FILENAME = "mcloth.py"
+# Graph object support (graph_ui.py, on mgraph.py and ffbv2.py): fetched with the rest on update
+_GRAPH_FILES = ("graph_ui.py", "mgraph.py", "ffbv2.py", "scene_sync.py", "meshlet.py")
+_GRAPH_URLS = [(f"https://raw.githubusercontent.com/J-Lyt/AFoPMeshTool/master/{f}", f) for f in _GRAPH_FILES]
 _update_status = None   # None = not checked, "up_to_date", or "vX.X.X available"
 _update_error  = None   # set if network fetch failed
+
+def _extras_loaded(context):
+    try:
+        from . import extras_ui
+        extras_ui.on_asset_loaded(context)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] {e}")
+
 
 def _download_data_file(url: str, filename: str):
     """Downloads a data file to the plugin folder."""
@@ -55,7 +68,25 @@ def _download_data_file(url: str, filename: str):
     except Exception as e:
         return False, str(e)
 
-def _mod_file_output(src_path: str, overwrite: bool = False) -> str:
+def _backup(path):
+    """Before a file is replaced: its first replaced version is kept as '<name>.bak' (the game's own
+    file, when that is what was there). A .bak that exists is never overwritten."""
+    try:
+        if path and os.path.isfile(path) and not os.path.isfile(path + ".bak"):
+            shutil.copy2(path, path + ".bak")
+            return path + ".bak"
+    except OSError as e:
+        print(f"[AFoPMT] couldn't keep a .bak of {path}: {e}")
+    return None
+
+
+def _mod_file_output(src_path: str, overwrite: bool = True) -> str:
+    """Exports replace the loaded file (its first replaced version kept as .bak; see _backup). No
+    _MOD copies are made any more."""
+    return src_path
+
+
+def _mod_file_output_old(src_path: str, overwrite: bool = False) -> str:
     """
     Determine the output file path with overwrite protection.
 
@@ -79,6 +110,39 @@ def _mod_file_output(src_path: str, overwrite: bool = False) -> str:
             return candidate
         i += 1
 
+_export_target = None   # set by File > Export: the file the user chose
+
+
+def _export_path(src_path: str, overwrite: bool = False) -> str:
+    """Where an export goes: <model collection's name>.mmb next to the loaded file when the collection
+    has been renamed (the loaded file is never touched then); otherwise as before - a _MOD copy, or
+    the loaded file itself with 'Overwrite existing file'."""
+    if _export_target:
+        return _export_target
+    try:
+        from . import scene_sync
+        stem = scene_sync.output_stem(asset)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] {e}")
+        stem = None
+    base = _strip_mod_suffix(Path(src_path).stem)
+    if stem and stem.lower() != base.lower():
+        return str(Path(src_path).parent / (stem + '.mmb'))
+    return _mod_file_output(src_path, overwrite=overwrite)
+
+
+def _follow_collection(out_path):
+    """After an export under the collection's name: the armature takes that name too, so the model
+    (reloaded and named after its file) still finds it."""
+    try:
+        from . import scene_sync
+        stem = _strip_mod_suffix(Path(out_path).stem)
+        if asset is not None and stem.lower() != (asset.name or "").lower():
+            scene_sync.follow_collection_name(asset, stem)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] {e}")
+
+
 def _check_data_files():
     """If any data files are missing, download them in the background"""
     plugin_dir = os.path.dirname(os.path.abspath(__file__))
@@ -86,7 +150,8 @@ def _check_data_files():
     for url, filename in [
         (_LOD_CFG_URL,   _LOD_CFG_FILENAME),
         (_MMB_JSON_URL,  _MMB_JSON_FILENAME),
-    ]:
+        (_MCLOTH_PY_URL, _MCLOTH_PY_FILENAME),
+    ] + _GRAPH_URLS:
         if not os.path.isfile(os.path.join(plugin_dir, filename)):
             missing.append((url, filename))
     if not missing:
@@ -123,6 +188,79 @@ def _check_update_thread():
         _update_status = f"v{remote[0]}.{remote[1]}.{remote[2]} available"
     else:
         _update_status = "up_to_date"
+
+# .mcloth reader/writer (no bpy). Package import with a path
+# fallback for single-file installs and headless runs; _check_data_files
+# downloads mcloth.py when missing (cloth export is disabled until restart).
+# NOTE: do NOT pre-assign `mcloth = None` before the relative import - the
+# `from . import` mechanism would bind the existing package attribute without
+# importing the submodule.
+try:
+    from . import mcloth
+except ImportError:
+    try:
+        import importlib.util as _ilu
+        _mc_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), _MCLOTH_PY_FILENAME)
+        _mc_spec = _ilu.spec_from_file_location("afop_mcloth", _mc_path)
+        mcloth = _ilu.module_from_spec(_mc_spec)
+        _mc_spec.loader.exec_module(mcloth)
+    except Exception as _mc_err:
+        mcloth = None
+        print(f"[AFoPMT] mcloth.py not available ({_mc_err}) - "
+              f"cloth export support disabled until Blender is restarted.")
+
+# --- UV encoding: binary divisor table ---
+# Each UV set stores its dequantization divisor as a float32.
+#
+# Known values:
+#   0.0     -> float32   : (8 bytes/vert, unquantized)
+#   4095.0  -> compact   : (uint16 % 4096) / 4095
+#   4096.0  -> wide      : signed int16 / 4096
+#   32767.0 -> int16_norm: signed int16 / 32767
+#
+# A block is only accepted as a divisor table when every entry matches one of
+# these values, so genuine hashes are never mistaken for divisors.
+_UV_KNOWN_DIVISORS = (0.0, 4095.0, 4096.0, 32767.0)
+
+def _uv_divisor_candidates(raw4_list):
+    """Decode a list of 4-byte chunks to float32 divisors, or return None if any
+    value is not a recognised divisor (i.e. the block is not a divisor table)."""
+    out = []
+    for _b in raw4_list:
+        if len(_b) != 4:
+            return None
+        _v = unpack('<f', _b)[0]
+        if _v not in _UV_KNOWN_DIVISORS:
+            return None
+        out.append(_v)
+    return out
+
+def _encoding_from_divisor(div):
+    """Map a divisor float to an encoding name, or None if not a usable divisor."""
+    if div == 0.0:
+        return 'float32'
+    if div == 4096.0:
+        return 'wide'
+    if div == 32767.0:
+        return 'int16_norm'
+    if div == 4095.0:
+        return 'compact'
+    return None
+
+def _resolve_uv_encoding(divisor, probe_plausible_f32, compact_ok):
+    """Returns the encoding for one UV set: 'float32', 'wide', 'compact', or 'int16_norm'.
+    Divisor table is authoritative; float32 is double-checked via byte probe to guard
+    against a stray entry producing NaN geometry. Falls back to probe + magnitude
+    heuristic when no table is present."""
+    if divisor is not None:
+        _enc = _encoding_from_divisor(divisor)
+        if _enc == 'float32':
+            return 'float32' if probe_plausible_f32 else 'int16_norm'
+        if _enc is not None:
+            return _enc
+    if probe_plausible_f32:
+        return 'float32'
+    return 'compact' if compact_ok else 'int16_norm'
 
 
 class ByteReader:
@@ -321,7 +459,8 @@ class BytePacker:
             #     v = int(abs(v) * (2 ** 15))
             # else:
             #     v = 2 ** 16 - int(abs(v) * (2 ** 15))
-            v = max(min(int(v * (2 ** 15)), 32767), -32768)
+            # the game's scale: 1.0 is 32767 (9,246 of its UV sets end exactly there; mmb_scan5)
+            v = max(min(int(round(v * 32767)), 32767), -32767)
         else:
             raise Exception("Couldn't normalize value as int16Norm, it wasn't between -1.0 and 1.0. Unknown max value.")
         return pack('<h', v)
@@ -451,6 +590,22 @@ class SkeletalMeshAsset(Asset):
                 self.faces_end_bytes = None
                 self.data_start = 0  # offset within mesh_file BytesIO where this LOD's block begins
                 self.lod_unk = 0  # v11 only: unknown uint32
+                # exported vc when _write_mod_file used the cloth slot-preserving layout
+                self.exported_slot_identity = 0
+                # appended slot -> mmb_vertex_order source, from the export-time
+                # vertex set (includes seam-split duplicates the Blender mesh lacks)
+                self.exported_append_sources = {}
+                # sim budget reuse: orphaned slots rewritten with new geometry
+                self.exported_sim_reused = set()
+                # sim slots whose position changed vs source (a sim MOVE)
+                self.exported_sim_moved = set()
+                # sim slots whose constraints are rebuilt, and whether the sim grew past its budget
+                self.exported_sim_rebuilt = set()
+                self.exported_sim_grown = False
+                # sim tri slots present in the CURRENT mesh (excl. phantoms)
+                self.exported_sim_valid_tris = None
+                # first appended slot index (== original vc) of the last slot export
+                self.exported_append_base = 0
 
             @property
             def lod_field_offset(self):
@@ -568,6 +723,27 @@ class SkeletalMeshAsset(Asset):
                         f.seek(8, 1)
                         indices = [br.uint8(f) for _ in range(4)]
                         iw[indices[0]] = 1.0
+                    elif stride == 16:
+                        if self.parent_mesh.position_type == 1:
+                            # Float XYZ position (12b) + 1x uint8 bone slot index + 3b padding.
+                            # Same as stride=12 (weight 1.0 on first index) but with float positions.
+                            f.seek(12, 1)
+                            index = br.uint8(f)
+                            iw[index] = 1.0
+                        else:
+                            # Int16 position (8b) + 4x uint8_norm weights + 4x uint8 indices
+                            f.seek(8, 1)
+                            weight_count = 4
+                            weights = []
+                            for w in range(weight_count):
+                                weight = br.uint8_norm(f)
+                                if weight > 0.0:
+                                    weights.append(weight)
+                            for i in range(weight_count):
+                                if i < len(weights):
+                                    iw[br.uint8(f)] = weights[i]
+                                else:
+                                    f.seek(1, 1)
                     elif stride == 20:
                         pos_skip = 12 if self.parent_mesh.position_type == 1 else 8
                         f.seek(pos_skip, 1)
@@ -688,7 +864,8 @@ class SkeletalMeshAsset(Asset):
             def get_normals(self,raw_mesh_file):
                 normals = []
                 stride = self.parent_mesh.normals_stride
-                color_count = self.parent_mesh.color_count
+                color_in_normals = getattr(self.parent_mesh, 'color_in_normals', True)
+                color_count = self.parent_mesh.color_count if color_in_normals else 0
                 f = raw_mesh_file
                 f.seek(self.vertex_data_offset_b)
                 v = Vector((0.0,0.0,1.0))
@@ -698,8 +875,8 @@ class SkeletalMeshAsset(Asset):
                 for i in range(self.vertex_count):
                     stride_start = f.tell()
                     if self.parent_mesh.normal_type == 0:
-                        # Layout: color(4*color_count) | tangent(4) | normal(4) | UV(4*uv_count)
-                        f.seek(4 * color_count, 1)  # skip color
+                        # Layout: color(4*cc) | tangent(4) | normal(4) | UV(4*uv_count)
+                        f.seek(4 * color_count, 1)  # skip color (0 bytes if no color)
                         raw_x = br.int8_norm(f)
                         if raw_x < _raw_x_min:
                             _raw_x_min = raw_x
@@ -713,7 +890,7 @@ class SkeletalMeshAsset(Asset):
                         v.negate()  # TODO not sure about this
                     elif self.parent_mesh.normal_type == 1:
                         # Layout: color(4*cc) | normal(12f) | tangent(12f) | sign(4f) | UV
-                        f.seek(4 * color_count, 1)  # skip colors before float normal
+                        f.seek(4 * color_count, 1)  # skip colors before float normal (0 bytes if no color)
                         self._all_w_zero = False
                         raw_x = br.float(f)
                         if raw_x < _raw_x_min:
@@ -738,52 +915,113 @@ class SkeletalMeshAsset(Asset):
                 """
                 uvs = []
                 stride = self.parent_mesh.normals_stride
-                color_count = self.parent_mesh.color_count
+                color_in_normals = getattr(self.parent_mesh, 'color_in_normals', True)
+                color_count = self.parent_mesh.color_count if color_in_normals else 0
                 normal_type = self.parent_mesh.normal_type
                 f = raw_mesh_file
                 f.seek(self.vertex_data_offset_b)
 
-                # Detect whether UVs are compact or int16_norm.
-                if self.vertex_count > 0:
-                    if normal_type == 0:
-                        uv_field_off = 4 * color_count + 4 + 4 + index * 4
-                    else:  # normal_type == 1
-                        uv_field_off = 4 * color_count + 12 + 12 + 4 + index * 4
-                    start_pos = f.tell()
-                    use_compact = True
-                    for i in range(self.vertex_count):
-                        f.seek(start_pos + i * stride + uv_field_off)
-                        raw_u = unpack('<h', f.read(2))[0]  # signed
-                        if abs(raw_u) > 8191:
-                            use_compact = False
-                            break
-                    f.seek(start_pos)
+                # --- UV encoding detection ---
+                # Per-set encoding comes from the binary divisor table (uv_divisors).
+                # Falls back to float32 probe then compact/int16_norm when mesh has no table.
+                _divs = getattr(self.parent_mesh, 'uv_divisors', None)
+
+                # Normal block before the UV region
+                #  normal_type 0 :  8 bytes (tangent(4)+normal(4))
+                #  normal_type 1 : 28 bytes (float normal(12)+tangent(12)+sign(4))
+                #  Float32 UV sets are 8 bytes wide, so field offsets accumulate variable widths.
+                if normal_type == 0:
+                    _normal_block_size = 8
+                else:
+                    _normal_block_size = 12 + 12 + 4
+                _color_prefix = 4 * color_count
+
+                # UV sets are packed at the END of the normals stride. When the
+                # divisor table is present, anchor the start offset from the stride
+                # end (stride - total_uv_bytes) so meshes with non-standard normal
+                # block sizes land correctly. Without a table, use the forward guess.
+                _cur_off = _color_prefix + _normal_block_size
+                if _divs:
+                    _nuv = max(1, self.parent_mesh.uv_count)
+                    _total_uv_bytes = sum(8 if d == 0.0 else 4 for d in _divs[:_nuv])
+                    _cur_off = max(_cur_off, stride - _total_uv_bytes)
+                _uv_field_off = _cur_off
+                _target_enc = 'int16_norm'
+                start_pos = f.tell()
+                for _ui in range(index + 1):
+                    _div = _divs[_ui] if (_divs is not None and _ui < len(_divs)) else None
+                    _plausible_f32 = False
+                    _compact_ok = True
+                    if self.vertex_count > 0:
+                        _pl = 0
+                        for _vi in range(self.vertex_count):
+                            f.seek(start_pos + _vi * stride + _cur_off)
+                            _fv = unpack('<f', f.read(4))[0]
+                            if _fv == _fv and (_fv == 0.0 or 1e-4 < abs(_fv) < 500):
+                                _pl += 1
+                            if _div is None:
+                                # Both axes must be small for compact; large values
+                                # on either axis rule it out (% 4096 would shred them).
+                                f.seek(start_pos + _vi * stride + _cur_off)
+                                _ru = unpack('<h', f.read(2))[0]
+                                _rv = unpack('<h', f.read(2))[0]
+                                if abs(_ru) > 8191 or abs(_rv) > 8191:
+                                    _compact_ok = False
+                        _plausible_f32 = (_pl / self.vertex_count) > 0.90
+                    _enc = _resolve_uv_encoding(_div, _plausible_f32, _compact_ok)
+                    _uv_field_off = _cur_off
+                    _target_enc = _enc
+                    _cur_off += 8 if _enc == 'float32' else 4
+                f.seek(start_pos)
+
+                _is_float32 = (_target_enc == 'float32')
+                use_wide = (_target_enc == 'wide')
+                use_compact = (_target_enc == 'compact')
 
                 for i in range(self.vertex_count):
-                    stride_start = f.tell()
-                    if normal_type == 0:
-                        # color(4*cc) | normal(4) | tangent(4) | UV(4*uv)
-                        f.seek(4 * color_count + 4 + 4, 1)
-                    elif normal_type == 1:
-                        # color(4*cc) | normal(12) | tangent(12) | sign(4) | UV(4*uv)
-                        f.seek(4 * color_count + 12 + 12 + 4, 1)
-                    f.seek(index * 4, 1)  # skip previous uv sets
-                    if use_compact:
+                    f.seek(start_pos + i * stride + _uv_field_off)
+                    if _is_float32:
+                        u = br.float(f)
+                        v = br.float(f)
+                    elif use_wide:
+                        _ru = unpack('<H', f.read(2))[0]
+                        _rv = unpack('<H', f.read(2))[0]
+                        u = ((_ru ^ 32768) - 32768) / 4096.0
+                        v = ((_rv ^ 32768) - 32768) / 4096.0
+                    elif use_compact:
                         u = br.uv_unorm_u(f)
                         v = br.uv_unorm_v(f)
                     else:
                         u = br.int16_norm(f)
                         v = br.int16_norm(f)
-                    f.seek(stride_start + stride)
                     uvs.append((u,v))
+
+                # Record which encoding was used for this UV set so callers can report it without re-running detection.
+                if _is_float32:
+                    _encoding_name = 'Float32'
+                elif use_wide:
+                    _encoding_name = 'Wide'
+                elif use_compact:
+                    _encoding_name = 'Compact'
+                else:
+                    _encoding_name = 'Int16'
+                if not hasattr(self, 'last_uv_encodings'):
+                    self.last_uv_encodings = {}
+                self.last_uv_encodings[index] = _encoding_name
+
                 return uvs
 
             def get_color(self,raw_mesh_file, index=0):
                 """
-               Seeks to Lod.vertex_data_offset_b and reads all Color data.
-               :param raw_mesh_file: file that is exported by SkeletalMeshAsset.Mesh.extract_mesh_file()
-               :return: a List of Tuples containing 4 floats as RGBA coordinates.
-               """
+                Seeks to Lod.vertex_data_offset_b and reads all Color data.
+                :param raw_mesh_file: file that is exported by SkeletalMeshAsset.Mesh.extract_mesh_file()
+                :return: a List of Tuples containing 4 floats as RGBA coordinates.
+                """
+
+                # If color is not present in the normals stride, return white.
+                if not getattr(self.parent_mesh, 'color_in_normals', True):
+                    return [(1.0, 1.0, 1.0, 1.0)] * self.vertex_count
+
                 colors = []
                 stride = self.parent_mesh.normals_stride
                 normal_type = self.parent_mesh.normal_type
@@ -847,8 +1085,10 @@ class SkeletalMeshAsset(Asset):
             self.name_offset = 0        # byte offset of the uint16 length prefix in the source file
             self.name_length = 0        # original byte count of the name field (from the uint16 prefix)
             self.pending_rename_new = ""  # staged mesh rename — applied to _MOD copy on next export
-            self.zeroed_out_in_session = False  # True if Zero Out was used this session
+            self.zeroed_out_in_session = False # True if mesh was zeroed out this session
+            self.zeroed_out_in_mmb = False     # True if mesh was zeroed out in the mmb
             self.lod_count = 0
+            self.lod_info_type = 0
             self.lods = []
             self.vertex_stride = 0
             self.normals_stride = 0
@@ -861,6 +1101,7 @@ class SkeletalMeshAsset(Asset):
             self.color_count = 0
             self.uv_count = 0
             self.normal_type = 0 # 0:int8_norm 1:floats
+            self.color_in_normals = True # False when color_count not in normals stride
             self.position_type = 0 # 0:int16_norm 1:floats
             self.mesh_file = None  # BytesIO of reversed ordered LOD mesh data (used by create_mesh_file)
         def parse(self, f):
@@ -877,7 +1118,9 @@ class SkeletalMeshAsset(Asset):
                 f.seek(4 * br.uint16(f), 1)
             else:
                 x_count = br.uint8(f)
-                f.seek(1 + 4 * x_count, 1)
+                f.seek(1, 1)
+                # the vertex declaration (one uint32 per element): kept for decl_io
+                self.vertex_decl_raw = list(unpack('<%dI' % x_count, f.read(4 * x_count)))
             self.u_count_offset = f.tell()
             u_count = br.uint16(f)
             for b in range(u_count):
@@ -900,7 +1143,16 @@ class SkeletalMeshAsset(Asset):
             #   v15/16/17, u==0: lod_info_type[1]
             if u_count > 0 and version not in (11, 12):
                 if version in (13, 14):
-                    f.seek(1, 1)  # v13/v14: 1-byte root_bone_index
+                    # v13/v14: 1-byte root_bone_index - but two v14 game files
+                    # (vh_turret_anti_air_weapon_01, vh_turret_flame_weapon_01) carry a 2-byte one,
+                    # which read as "no LODs" and then as garbage. Told apart by what follows:
+                    # lod_info_type (0/2), a LOD count of 1-8 and the 4-byte LOD map's first byte.
+                    _at = f.tell()
+                    _p = f.read(8)
+                    f.seek(_at)
+                    _one = len(_p) >= 3 and _p[1] in (0, 2) and 1 <= _p[2] <= 8
+                    _two = len(_p) >= 4 and _p[2] in (0, 2) and 1 <= _p[3] <= 8
+                    f.seek(2 if (version == 14 and _two and not _one) else 1, 1)
                 else:             # v15, v16, v17
                     f.seek(2, 1)  # v15+: 2-byte root_bone_index
                 lod_info_type = br.uint8(f)
@@ -910,13 +1162,24 @@ class SkeletalMeshAsset(Asset):
                 else:                  # v14, v15, v16, v17 with u_count == 0
                     lod_info_type = br.uint8(f)
 
+            self.lod_info_type = lod_info_type
             self.lod_count = br.uint8(f)
             f.seek(4, 1)  # unknown 4 bytes before LOD list
 
             # --- LOD list ---
             # v11: Each LOD is 40 bytes.
             # v12-v17: Each LOD is 36 bytes.
-            # lod_info_type == 2: 28 extra bytes per LOD (v15/v16/v17)
+            # lod_info_type == 2: 28 extra bytes per LOD (v15/v16/v17).
+            #   These hold a second per-LOD data block table (meshlet-style GPU data
+            #   stored after all primary LOD blocks) as 7 uint32s:
+            #     [0] cumulative offset of this LOD's block within the mesh's
+            #         reverse-ordered second-section data (like voa's base)
+            #     [1] meshlet descriptor count (32 bytes each)
+            #     [2..4] cumulative end offsets of descriptor/vertex/normal sub-blocks
+            #     [5] ABSOLUTE file offset of this LOD's second block
+            #     [6] size of this LOD's second block
+            #   Field [5] is the only absolute offset and must be shifted whenever
+            #   bytes are inserted/removed anywhere before it in the file.
             for l in range(self.lod_count):
                 lod = self.LOD(self, l)
                 lod.parse(f)
@@ -936,6 +1199,11 @@ class SkeletalMeshAsset(Asset):
             self.uv_count = br.uint8(f)
             f.seek(4 * self.uv_count, 1)
 
+            # uv_divisors: divisor table read from file (see _UV_KNOWN_DIVISORS).
+            # count_c/color_count is the authoritative UV set count when all entries
+            # are valid divisors -- the header uv_count can undercount (e.g. some meshes have uv_count=1 in
+            # the header but count_c=2 with valid divisors for both UV sets).
+            self.uv_divisors = None
             if version == 11:
                 self.color_count = 0 # v11 does not store color_count; always 0
             elif version in (16, 17):
@@ -943,22 +1211,39 @@ class SkeletalMeshAsset(Asset):
                 f.seek(4 * self.color_count, 1)
                 f.seek(4, 1) # unk after color (v16/v17)
                 count_c = br.uint8(f)
-                f.seek(4 * count_c, 1)
+                _div_raw = [f.read(4) for _ in range(count_c)]
+                _candidates = _uv_divisor_candidates(_div_raw)
+                if _candidates is not None:
+                    self.uv_divisors = _candidates
+                    self.uv_count = count_c
             else:
                 f.seek(4, 1) # unk before color (v12/v13/v15)
                 self.color_count = br.uint8(f)
-                f.seek(4 * self.color_count, 1)
+                _div_raw = [f.read(4) for _ in range(self.color_count)]
+                _candidates = _uv_divisor_candidates(_div_raw)
+                if _candidates is not None:
+                    self.uv_divisors = _candidates
+                    self.uv_count = self.color_count
 
             self.vertex_stride = br.uint16(f)
             self.normals_stride = br.uint16(f)
 
+            # --- Color-in-normals detection ---
+            # color_count is declared in the header but may not be present in the
+            # normals stride (e.g. meshes store color_count=1 in the header
+            # but allocate no color bytes in the normals block).
+            # Detection: if the normals stride is large enough to hold the normal
+            # block, all UV sets and color, then color IS in the normals stride.
+            _nb_with_color = self.normals_stride - 4 * self.color_count - 4 * self.uv_count
+            _nb_without_color = self.normals_stride - 4 * self.uv_count
+            self.color_in_normals = (_nb_with_color >= 8)
             # --- Normal type detection ---
             # normals_base = normals_stride - 4*uv_count - 4*color_count
             # normals_base > 8 -> normal_type 1 or 2 (float normals)
             # normals_base <= 8 -> normal_type 0 (int8_norm, 4-byte block)
             # normal_type 1: float normal(12) + tangent(12) + sign(4) = 28 bytes
             _normals_base = self.normals_stride - 4 * self.uv_count - 4 * self.color_count
-            if _normals_base == 28:
+            if _normals_base >= 28:
                 self.normal_type = 1  # float normal(12) + tangent(12) + sign(4) = 28 bytes fixed
             else:
                 self.normal_type = 0  # int8_norm normal(4) + tangent(4) = 8 bytes fixed
@@ -977,6 +1262,8 @@ class SkeletalMeshAsset(Asset):
                 self.position_type = 0  # int16
             elif self.vertex_stride in (28, 36):
                 self.position_type = 1  # float
+            elif self.vertex_stride == 12:
+                self.position_type = 1 if u_count == 0 else 0
             elif _normals_base >= 28:
                 self.position_type = 1  # float
             else:
@@ -995,6 +1282,7 @@ class SkeletalMeshAsset(Asset):
                 f.seek(20, 1)
             else:
                 f.seek(16, 1)
+            self.header_end = f.tell()   # end of this mesh's header (scene_sync appends meshes here)
         def extract_mesh_file(self,f):
             """
             Creates a file gathering the raw data of all Lods the Mesh.
@@ -1030,6 +1318,7 @@ class SkeletalMeshAsset(Asset):
         self.bone_count = br.uint32(f)
         for b in range(self.bone_count):
             self.bones.append(self.Bone(f))
+        self.mesh_count_offset = f.tell()
         self.mesh_count = br.uint32(f)
         for m in range(self.mesh_count):
             mesh = self.Mesh(self, index=m)
@@ -1077,6 +1366,11 @@ class BlenderMeshImporter:
         obj = bpy.data.objects.new(obj_name, obj_data)
         collection = BMI.find_or_create_collection(skeletal_mesh.name)
         collection.objects.link(obj)
+        try:
+            from . import scene_sync as _ss
+            _ss.record_import(collection, mesh.name, skeletal_mesh.name)
+        except Exception as _e:                # noqa: BLE001
+            print(f"[AFoPMT] {_e}")
 
         # Create BMesh
         bm = bmesh.new()
@@ -1112,6 +1406,10 @@ class BlenderMeshImporter:
         # Import triangles
         triangles = lod.get_triangles(raw_mesh_file)
         for tris in triangles:
+            # degenerate tris (repeated vertex) exist in exported cloth sim
+            # meshes: retargeted phantom slots can collapse; skip them.
+            if len(set(tris)) < 3:
+                continue
             face_vertices = []
             for v_index in tris:
                 tv = bm.verts[v_index]
@@ -1159,6 +1457,11 @@ class BlenderMeshImporter:
         bm.free()
         obj_data.update()
 
+        if mesh.uv_count > 0:
+            _enc_map = getattr(lod, 'last_uv_encodings', {})
+            _enc_list = '/'.join(_enc_map.get(i, '?') for i in range(mesh.uv_count))
+            print(f'UV Encoding: {mesh.uv_count} ({_enc_list})')
+
         # Store per-UV-layer centred flags as mesh attributes so export can
         # reverse the correct transform without re-detecting from Blender values.
         for uv_index, (centred_u, centred_v) in enumerate(uv_centred_flags):
@@ -1188,6 +1491,10 @@ class BlenderMeshImporter:
         # Some VAT meshes store animation-texture lookup data in the normals stream
         # rather than actual surface normals (e.g. geckofish: all ny=0, nz=0).
         # Detect degenerate normals (all pointing the same direction) and fall back to computing normals.
+        # Faces must be smooth-shaded for custom split normals to actually render smooth
+        # (flat-shaded faces ignore per-vertex normals, giving harsh per-facet lighting).
+        for poly in obj_data.polygons:
+            poly.use_smooth = True
         computed_normals = lod.get_normals(raw_mesh_file)
         degenerate = False
         if computed_normals:
@@ -1362,36 +1669,19 @@ class BlenderMeshExporter:
         obj_data.update()
 
     @staticmethod
-    def _triangulate_object(obj, compute_normals=False):
-        """
-        Triangulate all faces of obj in-place using the Triangulate modifier with
-        Keep Normals enabled, then optionally recompute smooth normals.
-        """
-        import bpy as _bpy
-
-        mod = obj.modifiers.new(name="_tri_export", type='TRIANGULATE')
-        mod.keep_custom_normals = True
-        mod.quad_method = 'BEAUTY'
-        mod.ngon_method = 'BEAUTY'
-
-        dg = _bpy.context.evaluated_depsgraph_get()
-        eval_obj = obj.evaluated_get(dg)
-        me = _bpy.data.meshes.new_from_object(eval_obj)
-
-        obj.data = me
-        obj.modifiers.remove(mod)
-        obj.data.update()
-
-        if compute_normals:
-            BME._compute_normals_for_object(obj)
-
-    @staticmethod
     def find_object_by_name(name=""):
+        # (an object that is exactly what was read from the model is left out of an export)
+        try:
+            from . import scene_sync as _ss
+            if name in _ss.export_skip:
+                return None
+        except Exception:
+            pass
         return bpy.data.objects.get(name, None)
 
     @staticmethod
     def _bake_parent_inverse(obj):
-        # If obj has a non-identity parent inverse matrix, bake it into the mesh
+        # If obj has a non-identity parent inverse matrix, bake it into the duplicate mesh's
         # vertex positions and reset it to identity so the exporter reads
         # coordinates in the correct space regardless of how the object was
         # parented or re-parented in Blender.
@@ -1407,13 +1697,62 @@ class BlenderMeshExporter:
         # Apply parent inverse into vertex positions
         for v in obj.data.vertices:
             v.co = pi @ v.co
-        # Reset to identity so future exports are clean
-        obj.matrix_parent_inverse = Matrix.Identity(4)
         obj.data.update()
-        print(f"[AFoPMT] Auto-baked parent inverse for '{obj.name}'")
 
     @staticmethod
-    def _write_mod_file(edited_lod_index_per_mesh: dict, out_path: str):
+    def _triangulate_object(obj, compute_normals=False, split_seams=False):
+        """
+        Temporarily modifies obj.data to apply seam split, parent inverse, and triangulation.
+        new_from_object is evaluated and then restores the original obj.data so mesh in Blender is untouched.
+        """
+        import bpy as _bpy
+        import bmesh as _bmesh
+
+        original_data = obj.data
+
+        # Copy of the mesh data for seam split, parent inverse, and triangulation
+        temp_data = original_data.copy()
+        obj.data = temp_data
+        try:
+            bm = _bmesh.new()
+            bm.from_mesh(obj.data)
+            bm.edges.ensure_lookup_table()
+            bm.verts.ensure_lookup_table()
+
+            seam_edges = [e for e in bm.edges if e.seam]
+            if seam_edges:
+                print(f"[AFoPMT] seam_edges: True")
+                _bmesh.ops.split_edges(bm, edges=seam_edges)
+                bm.to_mesh(obj.data)
+                obj.data.update()
+            bm.free()
+
+            BME._bake_parent_inverse(obj)
+
+            mod = obj.modifiers.new(name="_tri_export", type='TRIANGULATE')
+            mod.keep_custom_normals = True
+            mod.quad_method = 'BEAUTY'
+            mod.ngon_method = 'BEAUTY'
+
+            dg = _bpy.context.evaluated_depsgraph_get()
+            eval_obj = obj.evaluated_get(dg)
+            me = _bpy.data.meshes.new_from_object(eval_obj)
+            obj.modifiers.remove(mod)
+        finally:
+            # Always restore original_data and clean up temp_data
+            obj.data = original_data
+            _bpy.data.meshes.remove(temp_data)
+
+        # Replace with original_data
+        obj.data = me
+        obj.data.update()
+
+        if compute_normals:
+            print(f"[AFoPMT] compute_normals: True")
+            BME._compute_normals_for_object(obj)
+
+    @staticmethod
+    def _write_mod_file(edited_lod_index_per_mesh: dict, out_path: str, src_path: str = None):
         """
         For each mesh/LOD pair in edited_lod_index_per_mesh, the vertex, normal,
         and face data are rewritten from the current Blender mesh. All other LODs
@@ -1426,15 +1765,13 @@ class BlenderMeshExporter:
         :param edited_lod_index_per_mesh: dict mapping mesh_index -> lod_index to rewrite.
                A value of -1 means copy all LODs verbatim (no Blender mesh needed).
         :param out_path: destination file path to write.
+        :param src_path: file to copy unedited data from. Defaults to SWOMT.AssetPath.
+               ExportAllLODs passes the partially-written mod file here so each LOD
+               level accumulates on top of the previous one.
         """
         SWOMT = bpy.context.scene.SWOMT
-        src_path = SWOMT.AssetPath
-        export_normals = SWOMT.export_normals or _vert_count_changed()
-
-        # If a _MOD file already exists, use it as the source so successive exports accumulate.
-        mod_candidate = os.path.splitext(src_path)[0] + "_MOD.mmb"
-        if os.path.isfile(mod_candidate):
-            src_path = mod_candidate
+        if src_path is None:
+            src_path = SWOMT.AssetPath
 
         with open(src_path, 'rb') as src:
             file_data = bytearray(src.read())
@@ -1465,24 +1802,107 @@ class BlenderMeshExporter:
             new_vert_count  = len(obj.data.vertices)
             new_index_count = len(obj.data.polygons) * 3
 
+            # --- Slot-preserving layout for cloth render AND sim meshes ---
+            # The cloth runtime keys to the original vertex numbering: renumbering
+            # shreds the cloth in-game even with a fully consistent .mcloth.
+            # So every vertex keeps its ORIGINAL index slot - deleted vertices remain
+            # as face-less orphans copied verbatim.
+            # RENDER: new vertices are appended after the original slots.
+            # SIM: growing the sim counts crashes the engine (count-tied state we
+            # cannot see), so new sim verts REUSE orphaned slots and new tris
+            # reuse phantom tri slots - the sim BUDGET is the vanilla counts.
+            _is_cloth_render = mesh.name.endswith('_CLOTH_RENDER')
+            _is_cloth_sim = mesh.name.endswith('_CLOTH_SIM')
+            slot_map = None # blender vertex index -> final slot index
+            slot_final_vc = new_vert_count
+            lod.exported_append_sources = {}
+            lod.exported_append_base = 0
+            lod.exported_sim_reused = set()
+            lod.exported_sim_moved = set()
+            lod.exported_sim_valid_tris = None
+            lod.exported_sim_rebuilt = set()
+            lod.exported_sim_grown = False
+            if _is_cloth_render or _is_cloth_sim:
+                _orig_vc_file = unpack('<I', file_data[lod.start_offset:lod.start_offset + 4])[0]
+                if _orig_vc_file > 0:
+                    _attr = obj.data.attributes.get('mmb_vertex_order')
+                    # mmb_vertex_order values are valid slot claims only
+                    # when they refer to THIS LOD's original numbering.
+                    # Generated LODs carry LOD0 indices (mmb_lod_source) and from-scratch replacements
+                    # have no attribute: all their vertices are appended instead,
+                    # after the full set of orphaned original slots.
+                    _can_claim = (_attr is not None
+                                  and obj.get('mmb_lod_source', lod_index) == lod_index)
+                    slot_map = {}
+                    _claimed = set()
+                    _extras = []
+                    for _vi in range(new_vert_count):
+                        _ov = _attr.data[_vi].value if _can_claim else -1
+                        if 0 <= _ov < _orig_vc_file and _ov not in _claimed:
+                            slot_map[_vi] = _ov
+                            _claimed.add(_ov)
+                        else:
+                            _extras.append(_vi)
+                    if _is_cloth_sim and _extras:
+                        # Budget reuse: assign new verts to orphaned slots,
+                        # FREE (simulating) slots first so new geometry
+                        # simulates where possible. When there are not enough
+                        # orphans, append ALL extras; mixing reused slots with
+                        # appended slots would require both rewrite modes at
+                        # once and leave the reused-slot constraints stale.
+                        _orphans = [s for s in range(_orig_vc_file) if s not in _claimed]
+                        if len(_extras) <= len(_orphans):
+                            _free_flags = _sim_free_slot_flags(
+                                _orig_vc_file, mesh.name)
+                            _orphans.sort(
+                                key=lambda s: (not _free_flags[s])
+                                if _free_flags else 0)
+                            for _k, _vi in enumerate(_extras):
+                                _slot = _orphans[_k]
+                                slot_map[_vi] = _slot
+                                lod.exported_sim_reused.add(_slot)
+                            slot_final_vc = _orig_vc_file
+                        else:
+                            for _k, _vi in enumerate(_extras):
+                                slot_map[_vi] = _orig_vc_file + _k
+                            slot_final_vc = _orig_vc_file + len(_extras)
+                            lod.exported_sim_grown = True
+                            logger.warning(
+                                "%s: SIM vertex budget exceeded; using corrected "
+                                "count-growth path (%d -> %d vertices)",
+                                mesh.name, _orig_vc_file, slot_final_vc)
+                    else:
+                        for _k, _vi in enumerate(_extras):
+                            _slot = _orig_vc_file + _k
+                            slot_map[_vi] = _slot
+                            # Record each appended slot's source vertex for the
+                            # .mcloth row synthesis. Built here, from the EXPORT-time
+                            # vertex set: seam splitting may have appended duplicate
+                            # vertices that the restored Blender mesh doesn't have.
+                            if _attr is not None:
+                                lod.exported_append_sources[_slot] = _attr.data[_vi].value
+                        slot_final_vc = _orig_vc_file + len(_extras)
+                    lod.exported_append_base = _orig_vc_file
+
+            # The preserve-bytes path below copies a normals block sized for the
+            # original count, so rebuild whenever this LOD's count changed.
+            # Slot mode also rebuilds: rows are written into slot order.
+            export_normals = (SWOMT.export_normals or new_vert_count != lod.vertex_count or slot_map is not None)
+
             # Build new data blocks
             verts_buf = io.BytesIO()
             BME.write_vertices(verts_buf, mesh, lod_index)
-            if lod.vertex_end_bytes:
-                verts_buf.write(lod.vertex_end_bytes)
 
             norms_buf = io.BytesIO()
             if export_normals:
                 BME.write_normals(norms_buf, mesh, lod_index)
-                if lod.normals_end_bytes:
-                    norms_buf.write(lod.normals_end_bytes)
             else:
                 # Preserve the original normals bytes from the source file unchanged.
                 orig_higher_size = sum(
                     mesh.lods[li].data_size
                     for li in range(lod_index + 1, len(mesh.lods))
                 )
-                with open(SWOMT.AssetPath, 'rb') as orig_src:
+                with open(_source_mmb_path(SWOMT), 'rb') as orig_src:
                     orig_file_data = orig_src.read()
                 orig_data_offset = unpack('<I', orig_file_data[lod.data_offset_file_pos:lod.data_offset_file_pos + 4])[0]
                 file_vob_orig = unpack('<I', orig_file_data[lod.start_offset + lod.lod_field_offset + 16:lod.start_offset + lod.lod_field_offset + 20])[0]
@@ -1497,14 +1917,225 @@ class BlenderMeshExporter:
             # Detect uint32 indices
             orig_sa_pre = unpack('<I', file_data[lod.start_offset + lod.lod_field_offset + 8: lod.start_offset + lod.lod_field_offset + 12])[0]
             orig_fb_pre = unpack('<I', file_data[lod.start_offset + lod.lod_field_offset + 20: lod.start_offset + lod.lod_field_offset + 24])[0]
-            orig_uses_uint32_pre = (orig_fb_pre > 0 and orig_sa_pre == orig_fb_pre // 4)
-            BME.write_triangles(faces_buf, mesh, lod_index, force_uint32=orig_uses_uint32_pre or new_vert_count > 65535)
-            if lod.faces_end_bytes:
-                faces_buf.write(lod.faces_end_bytes)
+            orig_uses_uint32_pre = (
+                orig_fb_pre > 0 and orig_sa_pre * 4 == orig_fb_pre)
+            use_uint32_faces = orig_uses_uint32_pre or slot_final_vc > 65535
+            BME.write_triangles(faces_buf, mesh, lod_index, force_uint32=use_uint32_faces)
 
             vd = verts_buf.getvalue()
             nd = norms_buf.getvalue()
             fd = faces_buf.getvalue()
+
+            if slot_map is not None:
+                # Write the Blender-order rows into original-slot order.
+                # Unclaimed slots (deleted vertices) keep their original bytes.
+                _orig_vc_file = unpack('<I', file_data[lod.start_offset:lod.start_offset + 4])[0]
+                _higher = sum(mesh.lods[li].data_size
+                              for li in range(lod_index + 1, len(mesh.lods)))
+                _abs_voa = lod.data_offset + (lod.vertex_data_offset_a - _higher)
+                _abs_vob = lod.data_offset + (lod.vertex_data_offset_b - _higher)
+                vs = mesh.vertex_stride
+                ns = mesh.normals_stride
+
+                _vd_out = bytearray(slot_final_vc * vs)
+                _vd_out[:_orig_vc_file * vs] = file_data[_abs_voa:_abs_voa + _orig_vc_file * vs]
+                _nd_out = bytearray(slot_final_vc * ns)
+                _nd_out[:_orig_vc_file * ns] = file_data[_abs_vob:_abs_vob + _orig_vc_file * ns]
+                for _vi, _slot in slot_map.items():
+                    _vd_out[_slot * vs:(_slot + 1) * vs] = vd[_vi * vs:(_vi + 1) * vs]
+                    _nd_out[_slot * ns:(_slot + 1) * ns] = nd[_vi * ns:(_vi + 1) * ns]
+                # Record sim slots whose POSITION changed vs the source here,
+                # where the exact source/export slot mapping is still known;
+                # the mcloth layer cannot reconstruct that provenance later.
+                _position_elements = mesh.elements(semantic=0, stream=0)
+                if _is_cloth_sim and len(_position_elements) == 1:
+                    _position = _position_elements[0]
+                    _po = _position['offset']
+                    _pf = _position['format']
+                    def _decode_position(_row):
+                        _raw = _read_vertex_format(_row, _po, _pf)
+                        if _pf == 11:
+                            return tuple(_raw[i] / 32767.0 * _raw[3]
+                                         for i in range(3))
+                        return tuple(_raw[:3])
+                    for _slot in slot_map.values():
+                        if _slot >= _orig_vc_file or _slot in lod.exported_sim_reused:
+                            continue
+                        _o = _abs_voa + _slot * vs
+                        _op = _decode_position(file_data[_o:_o + vs])
+                        _np = _decode_position(
+                            _vd_out[_slot * vs:(_slot + 1) * vs])
+                        if ((_np[0]-_op[0])**2 + (_np[1]-_op[1])**2
+                                + (_np[2]-_op[2])**2) > 2.5e-9:  # 0.05mm
+                            lod.exported_sim_moved.add(_slot)
+                vd = bytes(_vd_out)
+                nd = bytes(_nd_out)
+
+                _isz = 4 if use_uint32_faces else 2
+                _ifmt = '<I' if use_uint32_faces else '<H'
+                if _is_cloth_sim:
+                    # Kept triangles retain their original slots. In budget
+                    # reuse mode, new faces consume phantom slots. When the
+                    # vertex domain grows, new faces append after the original
+                    # triangle domain and the mcloth per-triangle tables grow
+                    # with them.
+                    _orig_ic = unpack('<I', file_data[lod.start_offset + lod.lod_field_offset + 4:lod.start_offset + lod.lod_field_offset + 8])[0]
+                    _abs_fb0 = lod.data_offset + (lod.face_block_offset - _higher)
+                    _orig_face_bytes = bytearray(file_data[_abs_fb0:_abs_fb0 + _orig_ic * _isz])
+                    _orig_tri_slots = {}
+                    for _t in range(_orig_ic // 3):
+                        _tv = tuple(sorted(unpack(_ifmt, _orig_face_bytes[(_t * 3 + _j) * _isz:(_t * 3 + _j + 1) * _isz])[0]
+                                           for _j in range(3)))
+                        _orig_tri_slots.setdefault(_tv, []).append(_t)
+                    _matched_tris = set()
+                    _new_tris = []
+                    for _p in obj.data.polygons:
+                        _pv = list(_p.vertices)
+                        for _fi in range(1, len(_pv) - 1):
+                            _sv = (slot_map[_pv[0]], slot_map[_pv[_fi]], slot_map[_pv[_fi + 1]])
+                            _key = tuple(sorted(_sv))
+                            _cand = _orig_tri_slots.get(_key)
+                            if _cand:
+                                _t = _cand.pop()
+                                _matched_tris.add(_t) # kept original tri
+                                # A tri whose slot key coincides with a
+                                # DELETED tri keeps that tri's ORIGINAL
+                                # winding bytes - arbitrary for the new
+                                # geometry. Refresh the winding from the
+                                # Blender face when it touches a reused slot.
+                                if any(v in lod.exported_sim_reused
+                                       for v in _sv):
+                                    _orig_face_bytes[
+                                        _t * 3 * _isz:(_t + 1) * 3 * _isz] = (
+                                        pack(_ifmt, _sv[0])
+                                        + pack(_ifmt, _sv[2])
+                                        + pack(_ifmt, _sv[1]))
+                            else:
+                                _new_tris.append(_sv)
+                    _written_tris = set()
+                    _appended_face_bytes = bytearray()
+                    if lod.exported_sim_grown:
+                        # Growth appends replacement faces, so unmatched
+                        # original face slots would otherwise remain live and
+                        # overlap the edited topology. Preserve the slot/count
+                        # contract but make those obsolete slots genuinely
+                        # inert. Record their boundary vertices so mcloth can
+                        # replace stale constraints nearby.
+                        _deleted_slots = sorted(
+                            t for tl in _orig_tri_slots.values() for t in tl)
+                        for _t in _deleted_slots:
+                            _tv = [unpack(_ifmt, _orig_face_bytes[
+                                (_t*3+_j)*_isz:(_t*3+_j+1)*_isz])[0]
+                                for _j in range(3)]
+                            lod.exported_sim_rebuilt.update(_tv)
+                            _orig_face_bytes[
+                                _t * 3 * _isz:(_t + 1) * 3 * _isz] = (
+                                pack(_ifmt, _tv[0]) * 3)
+                        if _deleted_slots:
+                            logger.info(
+                                "%s: inactivated %d replaced SIM triangle "
+                                "slot(s); recooking %d boundary vertices",
+                                mesh.name, len(_deleted_slots),
+                                len(lod.exported_sim_rebuilt))
+                    if _new_tris:
+                        if lod.exported_sim_grown:
+                            _base_t = _orig_ic // 3
+                            for _k, _sv in enumerate(_new_tris):
+                                # engine winding (v0, v2, v1)
+                                _appended_face_bytes += (
+                                    pack(_ifmt, _sv[0])
+                                    + pack(_ifmt, _sv[2])
+                                    + pack(_ifmt, _sv[1]))
+                                _written_tris.add(_base_t + _k)
+                        else:
+                            _phantoms = [t for tl in _orig_tri_slots.values()
+                                         for t in tl]
+                            _phantoms.sort()
+                            if len(_new_tris) > len(_phantoms):
+                                raise ValueError(
+                                    f"'{mesh.name}' sim triangle budget exceeded: "
+                                    f"{len(_new_tris)} new triangles but only "
+                                    f"{len(_phantoms)} deleted slot(s) to reuse "
+                                    f"(vanilla budget {_orig_ic // 3}). Delete "
+                                    f"{len(_new_tris) - len(_phantoms)} more "
+                                    "sim faces first, or exceed the vertex "
+                                    "budget to use full topology growth.")
+                            for _sv, _t in zip(_new_tris, _phantoms):
+                                _orig_face_bytes[
+                                    _t * 3 * _isz:(_t + 1) * 3 * _isz] = (
+                                    pack(_ifmt, _sv[0])
+                                    + pack(_ifmt, _sv[2])
+                                    + pack(_ifmt, _sv[1]))
+                                _written_tris.add(_t)
+                    # Leftover phantom tris referencing a REUSED or MOVED slot
+                    # can stretch from their old neighborhood to the slot's
+                    # new position.  Besides producing visible/collision
+                    # slivers, growth-mode cooking can turn those edges into
+                    # real constraints.  Retarget each problematic reference
+                    # to a stable surviving original slot nearest its SOURCE
+                    # position, keeping the phantom local and inert.
+                    _problem_slots = (set(lod.exported_sim_reused)
+                                      | set(lod.exported_sim_moved))
+                    if _problem_slots and len(_position_elements) == 1:
+                        _leftover = {t for tl in _orig_tri_slots.values()
+                                     for t in tl} - _written_tris
+                        _surv = sorted(set(_claimed) - _problem_slots)
+                        def _fpos(s):
+                            _start = _abs_voa + s * vs
+                            return _decode_position(
+                                file_data[_start:_start + vs])
+                        _spos = {s: _fpos(s) for s in _surv}
+                        _near = {}
+                        for s in _problem_slots:
+                            p = _fpos(s)
+                            _near[s] = min(
+                                _surv, key=lambda u: (
+                                    (p[0]-_spos[u][0])**2
+                                    + (p[1]-_spos[u][1])**2
+                                    + (p[2]-_spos[u][2])**2)) \
+                                if _surv else s
+                        _retg = 0
+                        for _t in _leftover:
+                            _tv = [unpack(_ifmt, _orig_face_bytes[
+                                (_t*3+_j)*_isz:(_t*3+_j+1)*_isz])[0]
+                                for _j in range(3)]
+                            if any(v in _problem_slots for v in _tv):
+                                for _j in range(3):
+                                    _orig_face_bytes[
+                                        (_t*3+_j)*_isz:(_t*3+_j+1)*_isz] = \
+                                        pack(_ifmt, _near.get(_tv[_j],
+                                                              _tv[_j]))
+                                _retg += 1
+                        if _retg:
+                            logger.debug(
+                                "%s: %d leftover phantom triangle(s) retargeted "
+                                "off reused/moved slots",
+                                mesh.name, _retg)
+                    fd = bytes(_orig_face_bytes) + bytes(_appended_face_bytes)
+                    new_index_count = len(fd) // _isz
+                    # Tris that exist in the CURRENT sim mesh (kept originals +
+                    # rewritten slots). Leftover phantoms are excluded: render
+                    # rows referencing them must be re-attached or released.
+                    lod.exported_sim_valid_tris = _matched_tris | _written_tris
+                else:
+                    # Render: remap face indices from Blender to slot numbering.
+                    _fd_out = bytearray(len(fd))
+                    for _o in range(0, len(fd), _isz):
+                        _bvi = unpack(_ifmt, fd[_o:_o + _isz])[0]
+                        _fd_out[_o:_o + _isz] = pack(_ifmt, slot_map[_bvi])
+                    fd = bytes(_fd_out)
+
+                new_vert_count = slot_final_vc
+
+            if lod.vertex_end_bytes:
+                vd += lod.vertex_end_bytes
+            if export_normals and lod.normals_end_bytes:
+                nd += lod.normals_end_bytes
+            if lod.faces_end_bytes:
+                fd += lod.faces_end_bytes
+
+            # Signal the .mcloth rewriter to keep every row (identity mapping)
+            lod.exported_slot_identity = (slot_final_vc if slot_map is not None else 0)
 
             # higher_size: sum of data_size for LODs with index -> lod_index in this mesh.
             higher_size = sum(
@@ -1535,14 +2166,15 @@ class BlenderMeshExporter:
                 orig_vd_size = orig_vc * mesh.vertex_stride
                 orig_nd_size = orig_vc * mesh.normals_stride
                 orig_fd_size = orig_ic * orig_idx_size
-                orig_trailing_size = orig_data_size - orig_vd_size - orig_nd_size - orig_fd_size
             else:
-                orig_trailing_size = orig_data_size - len(vd) - len(nd) - len(fd)
+                orig_vc = unpack('<I', file_data[lod.start_offset:lod.start_offset + 4])[0]
+                orig_ic = unpack('<I', file_data[lod.start_offset + lod.lod_field_offset + 4:lod.start_offset + lod.lod_field_offset + 8])[0]
+                orig_vd_size = orig_vc * mesh.vertex_stride
+                orig_nd_size = orig_vc * mesh.normals_stride
+                orig_fd_size = orig_ic * 2 # uint16 indices
+            orig_trailing_size = orig_data_size - orig_vd_size - orig_nd_size - orig_fd_size
             if orig_trailing_size > 0:
-                if orig_uses_uint32_pre:
-                    trailing_abs = lod.data_offset + intra_voa + orig_vd_size + orig_nd_size + orig_fd_size
-                else:
-                    trailing_abs = lod.data_offset + intra_voa + len(vd) + len(nd) + len(fd)
+                trailing_abs = lod.data_offset + intra_voa + orig_vd_size + orig_nd_size + orig_fd_size
                 trailing_bytes = bytes(file_data[trailing_abs:trailing_abs + orig_trailing_size])
             else:
                 trailing_bytes = b''
@@ -1561,7 +2193,12 @@ class BlenderMeshExporter:
             if delta > 0:
                 # Growing: insert delta bytes into file_data at insert_at
                 file_data[insert_at:insert_at] = b'\x00' * delta
+            elif delta < 0:
+                # Shrinking: remove the freed bytes from file_data
+                shrink_start = lod.data_offset + intra_voa + new_data_size
+                del file_data[shrink_start:insert_at]
 
+            if delta != 0:
                 # Update data_offset for every LOD in every mesh whose block starts after the insertion point
                 for other_mesh in asset.meshes:
                     for other_lod in other_mesh.lods:
@@ -1575,19 +2212,35 @@ class BlenderMeshExporter:
                     asset_size += delta
                     file_data[4:8] = pack('<I', asset_size)
 
-                # Update voa/vob/fb for lower-indexed LODs in this mesh.
+                # Update voa/vob/fb AND size_a for lower-indexed LODs in this mesh.
+                # size_a must stay fb//2 (fb//4 for uint32 indices) or the mesh
+                # corrupts in-game.
                 for li in range(0, lod_index):
                     other_lod = mesh.lods[li]
                     so = other_lod.start_offset
                     fo = other_lod.lod_field_offset
+                    old_fb = unpack('<I', file_data[so + fo + 20:so + fo + 24])[0]
+                    old_sa = unpack('<I', file_data[so + fo + 8:so + fo + 12])[0]
                     for field_off in (12, 16, 20):  # voa, vob, fb
                         old = unpack('<I', file_data[so + fo + field_off:so + fo + field_off + 4])[0]
                         file_data[so + fo + field_off:so + fo + field_off + 4] = pack('<I', old + delta)
+                    other_uses_uint32 = (old_fb > 0 and old_sa == old_fb // 4)
+                    new_sa = (old_fb + delta) // 4 if other_uses_uint32 else (old_fb + delta) // 2
+                    file_data[so + fo + 8:so + fo + 12] = pack('<I', new_sa)
 
-            elif delta < 0:
-                # Shrinking: zero the freed bytes (no structural change needed)
-                shrink_start = lod.data_offset + intra_voa + new_data_size
-                file_data[shrink_start:insert_at] = b'\x00' * (-delta)
+                # Shift the second-section ABSOLUTE offsets - field [5] of the 28
+                # extra LOD header bytes (see the LOD list notes in Mesh.parse),
+                # located at data_offset field + 32. Those blocks live after all
+                # primary LOD blocks, so resizing any LOD moves them. '>=' matters:
+                # the first block starts exactly at insert_at when LOD0 grows.
+                for other_mesh in asset.meshes:
+                    if getattr(other_mesh, 'lod_info_type', 0) != 2:
+                        continue
+                    for other_lod in other_mesh.lods:
+                        sp = other_lod.data_offset_file_pos + 32
+                        old_val = unpack('<I', file_data[sp:sp + 4])[0]
+                        if old_val >= insert_at:
+                            file_data[sp:sp + 4] = pack('<I', old_val + delta)
 
             # Write the new vertex/normal/face data at their correct positions.
             abs_voa     = lod.data_offset + intra_voa
@@ -1645,35 +2298,6 @@ class BlenderMeshExporter:
                     other_lod.vertex_data_offset_b = unpack('<I', file_data[other_lod_so + other_lod_fo + 16:other_lod_so + other_lod_fo + 20])[0]
                     other_lod.face_block_offset = unpack('<I', file_data[other_lod_so + other_lod_fo + 20:other_lod_so + other_lod_fo + 24])[0]
 
-        # Auto-zero any mesh whose Blender object has a vert count of 0.
-        # This makes the mesh invisible in-game without breaking file structure.
-        for mesh in asset.meshes:
-            for li, lod in enumerate(mesh.lods):
-                obj_name = lod.blender_obj_name or f"{mesh.name}_LOD{li}"
-                obj = bpy.data.objects.get(obj_name)
-                if obj is None:
-                    continue  # object not in scene, leave it alone
-                if len(obj.data.vertices) != 0:
-                    continue  # has vertices, export normally
-                # Object exists but has no vertices - zero out all vertex positions.
-                pos_length = 8 if mesh.position_type == 0 else 12
-                higher_size = sum(
-                    mesh.lods[li2].data_size
-                    for li2 in range(li + 1, len(mesh.lods))
-                )
-                intra_voa = lod.vertex_data_offset_a - higher_size
-                abs_voa = lod.data_offset + intra_voa
-                stride = mesh.vertex_stride
-                for vi in range(lod.vertex_count):
-                    voff = abs_voa + vi * stride
-                    if mesh.position_type == 0:
-                        # int16 positions: write x=0, y=0, z=0, preserve w scale
-                        file_data[voff:voff + 6] = b'\x00' * 6
-                    else:
-                        # float positions: write 0.0, 0.0, 0.0
-                        file_data[voff:voff + 12] = b'\x00' * 12
-                print(f"[AFoPMT] Auto-zeroed empty mesh '{mesh.name}' LOD{li}")
-
         with open(out_path, 'wb') as out:
             out.write(file_data)
 
@@ -1725,6 +2349,10 @@ class BlenderMeshExporter:
             old_u = unpack('<H', file_data[mesh.u_count_offset:mesh.u_count_offset + 2])[0]
             file_data[mesh.u_count_offset:mesh.u_count_offset + 2] = pack('<H', old_u + n)
 
+            # The bone table lives in the header section - grow asset.size to match.
+            old_asset_size = unpack('<I', file_data[4:8])[0]
+            file_data[4:8] = pack('<I', old_asset_size + inserted_bytes)
+
             for other_mesh in skeletal_mesh.meshes:
                 for lod in other_mesh.lods:
                     if lod.data_offset_file_pos > insert_at:
@@ -1734,6 +2362,13 @@ class BlenderMeshExporter:
                     old_val = unpack('<I', file_data[field_pos:field_pos + 4])[0]
                     if old_val > 0:
                         file_data[field_pos:field_pos + 4] = pack('<I', old_val + inserted_bytes)
+                    # Shift the second-section absolute offset (field [5], data_offset field
+                    # + 32; see Mesh.parse) too.
+                    if getattr(other_mesh, 'lod_info_type', 0) == 2:
+                        sp = field_pos + 32
+                        sec2_val = unpack('<I', file_data[sp:sp + 4])[0]
+                        if sec2_val > 0:
+                            file_data[sp:sp + 4] = pack('<I', sec2_val + inserted_bytes)
                     lod.data_offset += inserted_bytes
                     lod.data_offset_file_pos = field_pos
 
@@ -1756,8 +2391,7 @@ class BlenderMeshExporter:
                 for lod in mesh.lods:
                     for v in range(lod.vertex_count):
                         f.seek(lod.data_offset + v * mesh.vertex_stride)
-                        lod.write_vertex_position(f, pos=(0.0, 0.0, 0.0),
-                                                  scale=None if mesh.position_type == 1 else 1)
+                        lod.write_vertex_position(f, pos=(0.0, 0.0, 0.0), scale=None if mesh.position_type == 1 else 1)
 
         # Mesh name rename
         if mesh.pending_rename_new:
@@ -1787,58 +2421,68 @@ class BlenderMeshExporter:
     @staticmethod
     def encode_weights_u8(sw):
         """
-        Encode pairs to uint8, then fix the integer sum to exactly 255 by adjusting the weight with the largest rounding error.
+        Encode pairs to uint8, then fix the integer sum to exactly 255.
+        Applies one-unit adjustments iteratively, always picking the entry
+        with the largest rounding error that can actually absorb the step
+        without clamping.
         """
         encoded = [(s, int(round(w * 255))) for s, w in sw]
         diff = 255 - sum(e for _, e in encoded)
-        if diff != 0:
-            errors = [(abs((sw[i][1] * 255) - encoded[i][1]), i) for i in range(len(encoded))]
-            _, idx = max(errors)
-            s, e = encoded[idx]
-            encoded[idx] = (s, max(0, min(255, e + diff)))
+        if diff == 0:
+            return encoded
+        step = 1 if diff > 0 else -1
+        for _ in range(abs(diff)):
+            best_err = -1
+            best_idx = -1
+            for i, (s, e) in enumerate(encoded):
+                if step == 1 and e >= 255:
+                    continue
+                if step == -1 and e <= 0:
+                    continue
+                err = abs((sw[i][1] * 255) - e)
+                if err > best_err:
+                    best_err = err
+                    best_idx = i
+            if best_idx == -1:
+                break
+            s, e = encoded[best_idx]
+            encoded[best_idx] = (s, e + step)
         return encoded
 
     @staticmethod
     def encode_weights_u16(sw):
         """
-        Encode pairs to uint16, then fix the integer sum to exactly 32767 by adjusting the largest rounding error.
+        Encode pairs to uint16, then fix the integer sum to exactly 32767.
+        Applies one-unit adjustments iteratively, always picking the entry
+        with the largest rounding error that can actually absorb the step
+        without clamping.
         """
         encoded = [(s, int(round(w * 32767))) for s, w in sw]
         diff = 32767 - sum(e for _, e in encoded)
-        if diff != 0:
-            errors = [(abs((sw[i][1] * 32767) - encoded[i][1]), i) for i in range(len(encoded))]
-            _, idx = max(errors)
-            s, e = encoded[idx]
-            encoded[idx] = (s, max(0, min(32767, e + diff)))
+        if diff == 0:
+            return encoded
+        step = 1 if diff > 0 else -1
+        for _ in range(abs(diff)):
+            best_err = -1
+            best_idx = -1
+            for i, (s, e) in enumerate(encoded):
+                if step == 1 and e >= 32767:
+                    continue
+                if step == -1 and e <= 0:
+                    continue
+                err = abs((sw[i][1] * 32767) - e)
+                if err > best_err:
+                    best_err = err
+                    best_idx = i
+            if best_idx == -1:
+                break
+            s, e = encoded[best_idx]
+            encoded[best_idx] = (s, e + step)
         return encoded
 
     @staticmethod
     def convert_coordinate(co):
         return Vector((co[0] * -1, co[1], co[2]))
-
-    @staticmethod
-    def find_unweighted_vertices(mesh: SkeletalMeshAsset.Mesh, lod_index=0):
-        """
-        Returns the count of vertices that have no bone weights.
-        """
-        obj = BME.find_object_by_name(mesh.name + f"_LOD{lod_index}")
-        if not obj:
-            return 0
-        mesh_bones = list(mesh.mesh_bones.keys())
-        name_to_mesh_slot = {
-            asset.bones[skel_idx].name: slot
-            for slot, skel_idx in enumerate(mesh_bones)
-            if skel_idx < len(asset.bones)
-        }
-        vgroup_to_mesh_slot = {vg.index: name_to_mesh_slot[vg.name]
-                               for vg in obj.vertex_groups if vg.name in name_to_mesh_slot}
-        return sum(
-            1 for v in obj.data.vertices
-            if not any(
-                vgroup_to_mesh_slot.get(vge.group) is not None and vge.weight > 0.0
-                for vge in v.groups
-            )
-        )
 
     @staticmethod
     def write_vertices(file, mesh:SkeletalMeshAsset.Mesh, lod_index=0):
@@ -1852,7 +2496,6 @@ class BlenderMeshExporter:
             bm.verts.ensure_lookup_table()
             stride = mesh.vertex_stride
             pos_length = 8 if mesh.position_type == 0 else 12
-            print(stride, mesh.position_type)
             mesh_bones = list(mesh.mesh_bones.keys())  # skeleton bone indices in mesh-slot order
 
             # Map: bone name -> mesh slot index
@@ -1933,8 +2576,10 @@ class BlenderMeshExporter:
             else:
                 original_w = [None] * len(data.vertices)
 
-            # Read original weight+index bytes per vertex when vert count is unchanged and export_weights is unchecked.
-            export_weights = bpy.context.scene.SWOMT.export_weights or _vert_count_changed()
+            # Read original weight+index bytes per vertex when THIS LOD's vert count
+            # is unchanged (they are indexed by vertex index) and export_weights is unchecked.
+            export_weights = (bpy.context.scene.SWOMT.export_weights
+                              or len(data.vertices) != lod.vertex_count)
             weight_bytes_per_vert = stride - pos_length
 
             # Compute abs_voa once for weight reading (use orig_data_offset from file)
@@ -1948,8 +2593,10 @@ class BlenderMeshExporter:
             orig_weight_bytes = None
             # Per-vertex data needed when export_weights=True and stride=32
             orig_stride32_data = None
-            # Per-vertex original slot indices for the else branch (strides 12, 16, 24 etc...)
-            orig_slot_indices = None
+            # Per-vertex original index bytes for packed-uint8 strides (stride=16 int16, else-branch)
+            # Used to preserve the original bone index in zero-weight padding slots, which the
+            # game may use as secondary bone references independent of weight.
+            orig_index_bytes = None
             # Detect stride=32 layout variant
             stride32_use_u16 = stride == 32 and len(mesh.mesh_bones) > 256
 
@@ -1973,12 +2620,9 @@ class BlenderMeshExporter:
                         src.seek(abs_voa_w + vi * stride + pos_length)
                         orig_weight_bytes.append(src.read(weight_bytes_per_vert))
             elif export_weights:
-                # Always read the original slot layout from the source file so we can
-                # preserve bone-slot order / secondary index data on export, regardless
-                # of whether the vertex count changed.  The per-vertex helper arrays are
-                # indexed by *original* vertex index and are only used when
-                # vert_count_matches is True inside the write loop (stride==32 path), or
-                # to supply the slot-index order for the else-stride path.
+                # Read the original weight/index data from the source file for stride=32
+                # meshes, where the layout variant (A/B/C) and active slot count must be
+                # preserved. Other strides always write weights sorted by descending weight.
                 if stride == 32 and lod.vertex_count > 0:
                     orig_stride32_data = []
                     with open(src_path, 'rb') as src:
@@ -1998,15 +2642,16 @@ class BlenderMeshExporter:
                                 all_w = unpack('<8H', src.read(16))
                                 all_i = list(src.read(8))
                             orig_stride32_data.append((all_w, all_i))
-                elif stride not in (12, 20, 36, 40, 44) and lod.vertex_count > 0:
-                    # else branch strides (12, 16 etc): wc = (stride - pos_length) / 2
-                    # weights are uint8, indices are uint8
-                    wc = int(weight_bytes_per_vert / 2)
-                    orig_slot_indices = []
+                elif stride not in (12, 20, 32, 36, 40, 44) and lod.vertex_count > 0:
+                    # Packed uint8 strides (stride=16 int16, stride=24, and any other else-branch
+                    # strides): read the original index bytes so zero-weight padding slots can
+                    # preserve the original bone index rather than being zeroed out.
+                    wc_idx = int(weight_bytes_per_vert / 2)
+                    orig_index_bytes = []
                     with open(src_path, 'rb') as src:
                         for vi in range(lod.vertex_count):
-                            src.seek(abs_voa_w + vi * stride + pos_length + wc)
-                            orig_slot_indices.append(list(src.read(wc)))
+                            src.seek(abs_voa_w + vi * stride + pos_length + wc_idx)
+                            orig_index_bytes.append(src.read(wc_idx))
 
             for vi, v in enumerate(bm.verts):
                 stride_start = f.tell()
@@ -2026,19 +2671,54 @@ class BlenderMeshExporter:
                     continue
 
                 # Gather bone weights
-                vertex = data.vertices[v.index]
                 raw_weights = []
-                for vge in vertex.groups:
-                    slot = vgroup_to_mesh_slot.get(vge.group)
-                    if slot is not None and vge.weight > 0.0:
-                        raw_weights.append((slot, vge.weight))
-                raw_weights.sort(key=lambda x: x[1], reverse=True)
+                if weight_bytes_per_vert > 0:
+                    vertex = data.vertices[v.index]
+                    for vge in vertex.groups:
+                        slot = vgroup_to_mesh_slot.get(vge.group)
+                        if slot is not None and vge.weight > 0.0:
+                            raw_weights.append((slot, vge.weight))
+                    raw_weights.sort(key=lambda x: x[1], reverse=True)
+
+                    if not raw_weights:
+                        raise ValueError(
+                            f"'{mesh.name}' LOD{lod_index} has vertices with no bone weights. "
+                            f"Assign bone weights to all vertices before exporting."
+                        )
 
                 # Write bone weights
-                if stride == 12:
+                #
+                # *** If a new `elif stride == N:` is added to the branch below, or an
+                # existing stride's index width (bp.uint8 vs bp.uint16) is changed,
+                # update '_UINT8_INDEX_LIMITED_STRIDES/_UINT16_NON_LIMITED_STRIDES' to match.
+                # Otherwise, the 256-slot-reuse logic in Add Bone Slots will stop catching meshes that need it. ***
+                if weight_bytes_per_vert == 0:
+                    pass
+                elif stride == 12:
                     # 4x uint8 bone slot indices, no weight bytes - Weight 1.0 on first index
                     for _ in range(4):
                         f.write(bp.uint8(raw_weights[0][0] if raw_weights else 0))
+
+                elif stride == 16:
+                    if pos_length == 12:
+                        # Float XYZ position (12b) + 1x uint8 bone slot index + 3b padding.
+                        # Same as stride=12 (weight 1.0 on first index) but with float positions.
+                        slot = raw_weights[0][0] if raw_weights else 0
+                        f.write(bp.uint8(slot))
+                        f.write(b'\x00\x00\x00')  # 3 padding bytes
+                    else:
+                        # Int16 position (8b) + 4x uint8_norm weights + 4x uint8 indices
+                        wc = 4
+                        sw = BME.normalize_weights(raw_weights, wc)
+                        enc = BME.encode_weights_u8(sw)
+                        for i in range(wc):
+                            f.write(bp.uint8(enc[i][1] if i < len(enc) else 0))
+                        orig_idx = orig_index_bytes[vi] if (orig_index_bytes is not None and vi < len(orig_index_bytes)) else None
+                        for i in range(wc):
+                            if i < len(enc):
+                                f.write(bp.uint8(enc[i][0]))
+                            else:
+                                f.write(bp.uint8(orig_idx[i] if orig_idx is not None else 0))
 
                 elif stride == 20:
                     max_bones = 4
@@ -2192,36 +2872,15 @@ class BlenderMeshExporter:
                 else:
                     wc = int((stride - pos_length) / 2)
                     sw = BME.normalize_weights(raw_weights, wc)
-                    vert_count_matches = len(data.vertices) == lod.vertex_count
-                    # Only use orig_slot_indices when vert count is unchanged AND this
-                    # vertex index exists in the original data. For replacement meshes
-                    # (vert count changed), the original slot order is irrelevant and
-                    # using it causes only the one slot that happens to match to get a
-                    # non-zero weight, pinning all verts to a single bone.
-                    if orig_slot_indices is not None and vert_count_matches and vi < len(orig_slot_indices):
-                        # Preserve original slot structure (vert count unchanged)
-                        # Inject any added-bone weights into zero-weight positions
-                        remaining = {s: w for s, w in BME.normalize_weights(raw_weights, wc)}
-                        slot_idxs = list(orig_slot_indices[vi])
-                        extra = sorted(remaining.keys() - set(slot_idxs),
-                                       key=lambda s: remaining[s], reverse=True)
-                        for k in range(len(slot_idxs)):
-                            if slot_idxs[k] not in remaining and extra:
-                                slot_idxs[k] = extra.pop(0)
-                        ordered = [(slot_idxs[k], remaining.pop(slot_idxs[k], 0.0)) for k in range(len(slot_idxs))]
-                        enc = BME.encode_weights_u8(ordered)
-                        for _, e in enc:
-                            f.write(bp.uint8(e))
-                        for slot_bone in slot_idxs:
-                            f.write(bp.uint8(slot_bone))
-                    else:
-                        # Replacement mesh or no original index entry: write Blender
-                        # weights sorted by descending weight into the available slots.
-                        enc = BME.encode_weights_u8(sw)
-                        for i in range(wc):
-                            f.write(bp.uint8(enc[i][1] if i < len(enc) else 0))
-                        for i in range(wc):
-                            f.write(bp.uint8(enc[i][0] if i < len(enc) else 0))
+                    enc = BME.encode_weights_u8(sw)
+                    for i in range(wc):
+                        f.write(bp.uint8(enc[i][1] if i < len(enc) else 0))
+                    orig_idx = orig_index_bytes[vi] if (orig_index_bytes is not None and vi < len(orig_index_bytes)) else None
+                    for i in range(wc):
+                        if i < len(enc):
+                            f.write(bp.uint8(enc[i][0]))
+                        else:
+                            f.write(bp.uint8(orig_idx[i] if orig_idx is not None else 0))
 
                 # Advance to next vertex slot
                 f.seek(stride_start + stride)
@@ -2234,6 +2893,28 @@ class BlenderMeshExporter:
         f = file
         obj = BME.find_object_by_name(mesh.name + f"_LOD{lod_index}")
         lod: SkeletalMeshAsset.Mesh.LOD = mesh.lods[lod_index]
+
+        # Per-vertex preservation data (colors/UVs/trailing/tangents) must be read from the
+        # LOD whose numbering mmb_vertex_order refers to - generated LODs carry LOD0 indices (mmb_lod_source).
+        # Vertex colors in particular hold the cloth driven-mask, so a wrong source scrambles it.
+        pres_li = lod_index
+        if obj is not None:
+            _src = obj.get('mmb_lod_source', lod_index)
+            if isinstance(_src, int) and 0 <= _src < len(mesh.lods):
+                pres_li = _src
+        pres_lod = mesh.lods[pres_li]
+        # The file's rows are 'this object's vertices' only while the file still holds, for that LOD,
+        # what the object was read from. After an export rewrote the LOD (other vertices, another
+        # order), vertex numbers and the order noted at import point at other vertices' rows: taking
+        # colours, tangents or spare bytes from them scrambled them a little more with each export.
+        # Then everything is written from the object, as for new geometry.
+        _rows_ok = False
+        if obj is not None:
+            try:
+                from . import decl_io as _dio
+                _rows_ok = _dio._rows_are_the_objects(obj, mesh, pres_li)
+            except Exception as _e:
+                print(f"[AFoPMT] {_e}")
         if obj:
             data = obj.data
 
@@ -2255,9 +2936,6 @@ class BlenderMeshExporter:
 
             # Gather per-vertex normal, tangent, bitangent-sign, and UV data from loops
             NTB = [(Vector((1.0, 0.0, 0.0)), Vector((0.0, 1.0, 0.0)), 1.0)] * len(data.vertices)
-            UVs = [[[(0.0, 0.0)] * len(data.vertices)] for _ in range(mesh.uv_count)]
-            # Build per-UV-layer data
-            uv_layers = bm.loops.layers.uv
             all_uvs = [[(0.0, 0.0)] * len(data.vertices) for _ in range(mesh.uv_count)]
 
             # Detect UV Convention
@@ -2269,39 +2947,49 @@ class BlenderMeshExporter:
                 cv_attr = data.attributes.get(f'mmb_uv{ui}_centred_v')
                 if cu_attr is not None:
                     uv_centred_u.append(bool(cu_attr.data[0].value))
-                elif ui < len(uv_layers):
+                elif ui < len(data.uv_layers):
                     uv_centred_u.append(False)
                 else:
                     uv_centred_u.append(False)
                 if cv_attr is not None:
                     uv_centred_v.append(bool(cv_attr.data[0].value))
-                elif ui < len(uv_layers):
-                    # Fallback
-                    v_vals = [loop[uv_layers[ui]].uv[1] for bface in bm.faces for loop in bface.loops]
+                elif ui < len(data.uv_layers):
+                    v_vals = [data.uv_layers[ui].data[li].uv[1] for li in range(len(data.loops))]
                     v_min, v_max = min(v_vals), max(v_vals)
                     uv_centred_v.append(v_min < -0.05 and abs((v_min + v_max) / 2.0 - 0.5) < 0.15)
                 else:
                     uv_centred_v.append(False)
 
-            for bface in bm.faces:
-                for loop in bface.loops:
-                    vi = loop.vert.index
-                    for ui in range(mesh.uv_count):
-                        if ui < len(uv_layers):
-                            u_bl = loop[uv_layers[ui]].uv[0]
-                            v_bl = loop[uv_layers[ui]].uv[1]
-                            u = u_bl
-                            v = v_bl - 0.5 if uv_centred_v[ui] else 1 - v_bl
-                            all_uvs[ui][vi] = (u, v)
+            uv_accum = [[None] * len(data.vertices) for _ in range(mesh.uv_count)]
+
+            # For vertices shared between faces with different UVs (seams), average all loop UV values
+            for ui in range(mesh.uv_count):
+                if ui >= len(data.uv_layers):
+                    continue
+                uv_data = data.uv_layers[ui].data
+                for li, loop in enumerate(data.loops):
+                    vi = loop.vertex_index
+                    u_bl, v_bl = uv_data[li].uv
+                    u = u_bl
+                    v = v_bl - 0.5 if uv_centred_v[ui] else 1 - v_bl
+                    if uv_accum[ui][vi] is None:
+                        uv_accum[ui][vi] = [u, v, 1]
+                    else:
+                        uv_accum[ui][vi][0] += u
+                        uv_accum[ui][vi][1] += v
+                        uv_accum[ui][vi][2] += 1
+            for ui in range(mesh.uv_count):
+                for vi in range(len(data.vertices)):
+                    if uv_accum[ui][vi] is not None:
+                        u_sum, v_sum, count = uv_accum[ui][vi]
+                        all_uvs[ui][vi] = (u_sum / count, v_sum / count)
 
             for l in data.loops:
                 flip = -1.0 if l.bitangent_sign == -1 else 1.0
                 NTB[l.vertex_index] = (l.normal, l.tangent, flip)
 
-            color_layer = bm.verts.layers.float_color.get("Color_0")
-
             SWOMT = bpy.context.scene.SWOMT
-            export_uvs = SWOMT.export_uvs or _vert_count_changed()
+            export_uvs = SWOMT.export_uvs or len(data.vertices) != lod.vertex_count or not _rows_ok
 
             if mesh.normal_type == 0:
                 # int8_norm format:
@@ -2313,19 +3001,24 @@ class BlenderMeshExporter:
                 # Read original nw and tangent bytes from source for all vertices.
                 SWOMT = bpy.context.scene.SWOMT
                 # Always read nw and tangent bytes from the original asset file.
-                higher_size = sum(
-                    mesh.lods[li].data_size
-                    for li in range(lod_index + 1, len(mesh.lods))
-                )
-                vert_count_unchanged = len(data.vertices) == lod.vertex_count
+                vert_count_unchanged = len(data.vertices) == lod.vertex_count and _rows_ok
                 with open(SWOMT.AssetPath, 'rb') as orig_src:
                     orig_file_bytes = orig_src.read()
-                orig_do  = unpack('<I', orig_file_bytes[lod.data_offset_file_pos:lod.data_offset_file_pos+4])[0]
-                orig_vob = unpack('<I', orig_file_bytes[lod.start_offset + lod.lod_field_offset + 16:lod.start_offset + lod.lod_field_offset + 20])[0]
-                orig_voa = unpack('<I', orig_file_bytes[lod.start_offset + lod.lod_field_offset + 12:lod.start_offset + lod.lod_field_offset + 16])[0]
+                # Higher-LOD data sizes must come from the ORIGINAL file too:
+                # in-memory sizes already reflect earlier passes of a multi-LOD
+                # export, which would corrupt the preservation read offsets.
+                higher_size = sum(
+                    unpack('<I', orig_file_bytes[
+                        mesh.lods[li].start_offset + mesh.lods[li].lod_field_offset + 28:
+                        mesh.lods[li].start_offset + mesh.lods[li].lod_field_offset + 32])[0]
+                    for li in range(pres_li + 1, len(mesh.lods))
+                )
+                orig_do  = unpack('<I', orig_file_bytes[pres_lod.data_offset_file_pos:pres_lod.data_offset_file_pos+4])[0]
+                orig_vob = unpack('<I', orig_file_bytes[pres_lod.start_offset + pres_lod.lod_field_offset + 16:pres_lod.start_offset + pres_lod.lod_field_offset + 20])[0]
+                orig_voa = unpack('<I', orig_file_bytes[pres_lod.start_offset + pres_lod.lod_field_offset + 12:pres_lod.start_offset + pres_lod.lod_field_offset + 16])[0]
                 abs_vob_src = orig_do + (orig_vob - higher_size)
                 abs_voa_src = orig_do + (orig_voa - higher_size)
-                orig_vc_src = unpack('<I', orig_file_bytes[lod.start_offset:lod.start_offset+4])[0]
+                orig_vc_src = unpack('<I', orig_file_bytes[pres_lod.start_offset:pres_lod.start_offset+4])[0]
                 ns = mesh.normals_stride
                 vs = mesh.vertex_stride
 
@@ -2336,36 +3029,78 @@ class BlenderMeshExporter:
                 orig_uvs      = []  # list of raw 4*uv_count byte chunks per vertex
                 orig_trailing = []  # any extra bytes after color+normal+tangent+UVs
 
-                # color(4*cc) | normal(4) | tangent(4) | UV
-                cc = mesh.color_count
-                uv_off_in_stride = 4 * cc + 4 + 4
-                written_per_vert = 4 * cc + 4 + 4 + 4 * mesh.uv_count
+                # color(4*cc) | normal(4) | tangent(4) | UV (per-set, variable width)
+                color_count = mesh.color_count if getattr(mesh, 'color_in_normals', True) else 0
+                _normal_block = 8  # tangent(4) + normal(4)
+                _color_prefix = 4 * color_count
+
+                # Detect per-UV-set encoding from the original file bytes.
+                # _uv_is_float32[ui] : 8-byte float pair
+                # _uv_wide[ui]       : signed int16/4096, no modulo, native range ~[-8,8]
+                # _uv_compact[ui]    : uv_unorm; else int16_norm.
+                _uv_is_float32 = []
+                _uv_wide = []
+                _uv_compact = []
+                _uv_u_divisor = []
+                _uv_v_divisor = []
+                _uv_field_offs = []
+                _cur = _color_prefix + _normal_block
+                _exp_divs = getattr(mesh, 'uv_divisors', None)
+                for _ui in range(mesh.uv_count):
+                    _div = _exp_divs[_ui] if (_exp_divs is not None and _ui < len(_exp_divs)) else None
+                    _plausible = 0
+                    _compact_ok = True
+                    if orig_vc_src > 0:
+                        for _ni in range(orig_vc_src):
+                            _o = abs_vob_src + _ni * ns + _cur
+                            _fv = unpack('<f', orig_file_bytes[_o:_o + 4])[0]
+                            if _fv == _fv and (_fv == 0.0 or 1e-4 < abs(_fv) < 500):
+                                _plausible += 1
+                            if _div is None:
+                                _rs = unpack('<h', orig_file_bytes[_o:_o + 2])[0]
+                                if abs(_rs) > 8191:
+                                    _compact_ok = False
+                        _plausible_f32 = (_plausible / orig_vc_src) > 0.90
+                    else:
+                        _plausible_f32 = False
+                    _enc = _resolve_uv_encoding(_div, _plausible_f32, _compact_ok)
+                    _uv_field_offs.append(_cur)
+                    _is_f32 = (_enc == 'float32')
+                    _uv_is_float32.append(_is_f32)
+                    if _is_f32:
+                        _uv_wide.append(False); _uv_compact.append(False)
+                        _uv_u_divisor.append(1.0); _uv_v_divisor.append(1.0)
+                        _cur += 8
+                    elif _enc == 'wide':
+                        _uv_wide.append(True); _uv_compact.append(False)
+                        _uv_u_divisor.append(4096.0); _uv_v_divisor.append(4096.0)
+                        _cur += 4
+                    else:
+                        _uv_wide.append(False)
+                        _uv_u_divisor.append(1.0); _uv_v_divisor.append(1.0)
+                        _uv_compact.append(_enc == 'compact')
+                        _cur += 4
+                _total_uv_bytes = _cur - (_color_prefix + _normal_block)
+                uv_off_in_stride = _color_prefix + _normal_block
+                written_per_vert = _color_prefix + _normal_block + _total_uv_bytes
                 trailing_per_vert = ns - written_per_vert
                 for ni in range(orig_vc_src):
                     off = abs_vob_src + ni * ns
-                    normal_off = off + 4 * cc
+                    normal_off = off + _color_prefix
                     tangent_off = normal_off + 4
                     uv_off = tangent_off + 4
                     orig_nw.append(unpack('<b', orig_file_bytes[normal_off + 3:normal_off + 4])[0])
                     orig_tangents.append(orig_file_bytes[tangent_off:tangent_off + 4])
-                    if mesh.color_count > 0:
-                        orig_colors.append(orig_file_bytes[off:off + 4 * mesh.color_count])
+                    if color_count > 0:
+                        orig_colors.append(orig_file_bytes[off:off + 4 * color_count])
                     if mesh.uv_count > 0:
-                        orig_uvs.append(orig_file_bytes[uv_off:uv_off + 4 * mesh.uv_count])
+                        orig_uvs.append(orig_file_bytes[uv_off:uv_off + _total_uv_bytes])
                     if trailing_per_vert > 0:
                         trail_off = off + written_per_vert
                         orig_trailing.append(orig_file_bytes[trail_off:trail_off + trailing_per_vert])
-                # Detect compact UVs
-                uv_compact = False
-                if mesh.uv_count > 0 and orig_vc_src > 0:
-                    uv_compact = True
-                    for ni in range(orig_vc_src):
-                        raw_u = unpack('<h', orig_file_bytes[abs_vob_src + ni * ns + uv_off_in_stride: abs_vob_src + ni * ns + uv_off_in_stride + 2])[0]
-                        if abs(raw_u) > 8191:
-                            uv_compact = False
-                            break
-                print(f"[AFoPMT] {mesh.name} LOD{lod_index} (nt=0): uv_compact={uv_compact} uv_off={uv_off_in_stride} ns={ns} cc={cc} first_raw_u={unpack('<h', orig_file_bytes[abs_vob_src + uv_off_in_stride : abs_vob_src + uv_off_in_stride + 2])[0] if orig_vc_src > 0 else 'N/A'}")
 
+                if not _rows_ok:
+                    orig_colors, orig_uvs, orig_trailing = [], [], []
                 # Build per-vertex source index using mmb_vertex_order attribute if present
                 orig_idx_attr = data.attributes.get("mmb_vertex_order")
                 if orig_idx_attr is not None:
@@ -2401,18 +3136,25 @@ class BlenderMeshExporter:
                     # Layout: color(4*color_count) | normal(4) | tangent(4) | UV(4*uv_count)
 
                     # Write vertex color: preserve original bytes unless Export Vertex Colors is on.
-                    if mesh.color_count > 0:
-                        if SWOMT.export_vertex_colors and color_layer is not None:
-                            # Export from Blender color layer
-                            vertex_color = bm.verts[v.index][color_layer]
-                            for c in vertex_color:
-                                f.write(bp.uint8_norm(c))
+                    if color_count > 0:
+                        if SWOMT.export_vertex_colors or not _rows_ok:
+                            for ci in range(color_count):
+                                layer = bm.verts.layers.float_color.get(f"Color_{ci}")
+                                if layer is not None:
+                                    vertex_color = bm.verts[v.index][layer]
+                                    for c in vertex_color:
+                                        f.write(bp.uint8_norm(c))
+                                elif orig_colors and src_vi < len(orig_colors):
+                                    # Preserve original bytes verbatim
+                                    f.write(orig_colors[src_vi][ci * 4:ci * 4 + 4])
+                                else:
+                                    f.write(b'\x00' * 4)
                         elif orig_colors and src_vi < len(orig_colors):
                             # Preserve original bytes verbatim
                             f.write(orig_colors[src_vi])
                         else:
                             # No source - write zeros
-                            f.write(b'\x00' * (4 * mesh.color_count))
+                            f.write(b'\x00' * (4 * color_count))
 
                     # Write normal as int8 (scale to [-127,127], flip x)
                     def clamp_i8(val):
@@ -2423,18 +3165,174 @@ class BlenderMeshExporter:
                     nw_val = orig_nw[src_vi] if read_orig_nw else -1
                     f.write(bp.int8(nw_val))
 
-                    # Write tangent
-                    if orig_tangents:
+                    # Write tangent: the original's bytes only while the mesh still has the
+                    # original's vertices; new or re-cut geometry gets the tangent Blender computed
+                    # (it used to get the old model's tangents by vertex number - noise the game
+                    # shaded normal maps with)
+                    if orig_tangents and vert_count_unchanged:
                         f.write(orig_tangents[src_vi])
                     else:
-                        f.write(bp.X10Y10Z10W2(tangent[0] * -1, tangent[1], tangent[2], max(0, int(flip))))
+                        # The tangent is four int8 like the normal: x, y, z (x mirrored) and the
+                        # handedness as +127 / -127. (Checked on the game's files, mmb_scan Dec 2026:
+                        # this slot holds unit int8 vectors along dP/du whose 4th byte is +-127.
+                        # Up to v0.1.76 a 10:10:10:2 packing was written here, which the game read
+                        # as a meaningless tangent on any mesh whose vertex count had changed.)
+                        f.write(bp.int8(clamp_i8(tangent[0] * -1)))
+                        f.write(bp.int8(clamp_i8(tangent[1])))
+                        f.write(bp.int8(clamp_i8(tangent[2])))
+                        f.write(bp.int8(127 if flip >= 0 else -127))
 
                     # Write UVs
                     if mesh.uv_count > 0:
                         if export_uvs:
                             for ui in range(mesh.uv_count):
                                 u, v_uv = all_uvs[ui][v.index]
-                                if uv_compact:
+                                if _uv_is_float32[ui]:
+                                    f.write(bp.float(u))
+                                    f.write(bp.float(v_uv))
+                                elif _uv_wide[ui]:
+                                    # signed int16 = round(u * 4096), no folding/clamping
+                                    # to [0,1] since wide encoding represents the full
+                                    # tiled value directly.
+                                    _u_raw = max(-32767, min(32767, int(round(u * _uv_u_divisor[ui]))))
+                                    _v_raw = max(-32767, min(32767, int(round(v_uv * _uv_v_divisor[ui]))))
+                                    f.write(pack('<h', _u_raw))
+                                    f.write(pack('<h', _v_raw))
+                                elif _uv_compact[ui]:
+                                    f.write(bp.uv_unorm_u(max(0.0, min(1.0, u))))
+                                    f.write(bp.uv_unorm_v(max(0.0, min(1.0, v_uv))))
+                                else:
+                                    f.write(bp.int16_norm(max(-1.0, min(1.0, u))))
+                                    f.write(bp.int16_norm(max(-1.0, min(1.0, v_uv))))
+                        elif orig_uvs and src_vi < len(orig_uvs):
+                            f.write(orig_uvs[src_vi])
+                        else:
+                            f.write(b'\x00' * _total_uv_bytes)
+
+                    # Preserve any trailing bytes
+                    if orig_trailing and src_vi < len(orig_trailing):
+                        f.write(orig_trailing[src_vi])
+                    elif trailing_per_vert > 0:
+                        f.write(b'\x00' * trailing_per_vert)
+
+            else:
+                # float format (normal_type == 1 or 2).
+                # normal_type 1: color(4*cc) | normal(12f) | tangent(12f) | sign(4f) | UV(4*uv)
+                SWOMT = bpy.context.scene.SWOMT
+                vert_count_unchanged = len(data.vertices) == lod.vertex_count and _rows_ok
+                with open(SWOMT.AssetPath, 'rb') as orig_src:
+                    orig_file_bytes = orig_src.read()
+                # Higher-LOD data sizes must come from the ORIGINAL file too:
+                # in-memory sizes already reflect earlier passes of a multi-LOD
+                # export, which would corrupt the preservation read offsets.
+                higher_size = sum(
+                    unpack('<I', orig_file_bytes[
+                        mesh.lods[li].start_offset + mesh.lods[li].lod_field_offset + 28:
+                        mesh.lods[li].start_offset + mesh.lods[li].lod_field_offset + 32])[0]
+                    for li in range(pres_li + 1, len(mesh.lods))
+                )
+                orig_do  = unpack('<I', orig_file_bytes[pres_lod.data_offset_file_pos:pres_lod.data_offset_file_pos+4])[0]
+                orig_vob = unpack('<I', orig_file_bytes[pres_lod.start_offset+pres_lod.lod_field_offset+16:pres_lod.start_offset+pres_lod.lod_field_offset+20])[0]
+                abs_vob_src = orig_do + (orig_vob - higher_size)
+                orig_vc_src = unpack('<I', orig_file_bytes[pres_lod.start_offset:pres_lod.start_offset+4])[0]
+                ns = mesh.normals_stride
+
+                orig_colors = []
+                orig_uvs    = []
+                orig_trailing = []
+                # color(4*cc) | normal(12) | tangent(12) | sign(4) | UV
+                color_count = mesh.color_count if getattr(mesh, 'color_in_normals', True) else 0
+                color_off_in_stride = 0
+                uv_off_in_stride    = 4 * color_count + 12 + 12 + 4
+                # Per-set encoding from the binary divisor table (this float-normal
+                # path stores every UV set as a 4-byte int form).
+                _uv_wide = []
+                _uv_compact = []
+                _uv_u_divisor = []
+                _uv_v_divisor = []
+                _exp_divs = getattr(mesh, 'uv_divisors', None)
+                for _ui in range(mesh.uv_count):
+                    _off0 = uv_off_in_stride + _ui * 4
+                    _div = _exp_divs[_ui] if (_exp_divs is not None and _ui < len(_exp_divs)) else None
+                    _compact_ok = True
+                    if _div is None:
+                        for _ni in range(orig_vc_src):
+                            _off = abs_vob_src + _ni * ns + _off0
+                            _rs = unpack('<h', orig_file_bytes[_off:_off + 2])[0]
+                            if abs(_rs) > 8191:
+                                _compact_ok = False
+                                break
+                    # 4-byte fixed stride here, so a float32 divisor cannot widen the
+                    # layout; fall back to int16_norm in that (unseen) case.
+                    _enc = _resolve_uv_encoding(_div, False, _compact_ok)
+                    if _enc == 'wide':
+                        _uv_wide.append(True); _uv_compact.append(False)
+                        _uv_u_divisor.append(4096.0); _uv_v_divisor.append(4096.0)
+                    else:
+                        _uv_wide.append(False)
+                        _uv_u_divisor.append(1.0); _uv_v_divisor.append(1.0)
+                        _uv_compact.append(_enc == 'compact')
+                written_per_vert = uv_off_in_stride + 4 * mesh.uv_count
+                trailing_per_vert = ns - written_per_vert
+                for ni in range(orig_vc_src):
+                    off = abs_vob_src + ni * ns
+                    if color_count > 0:
+                        orig_colors.append(orig_file_bytes[off + color_off_in_stride:off + color_off_in_stride + 4 * color_count])
+                    if mesh.uv_count > 0:
+                        orig_uvs.append(orig_file_bytes[off + uv_off_in_stride:off + uv_off_in_stride + 4 * mesh.uv_count])
+                    if trailing_per_vert > 0:
+                        trail_off = off + written_per_vert
+                        orig_trailing.append(orig_file_bytes[trail_off:trail_off + trailing_per_vert])
+
+                if not _rows_ok:
+                    orig_colors, orig_uvs, orig_trailing = [], [], []
+                orig_idx_attr = data.attributes.get("mmb_vertex_order")
+                orig_idx_for_vi = ({vi: orig_idx_attr.data[vi].value for vi in range(len(data.vertices))}
+                                   if orig_idx_attr is not None else None)
+
+                for vi, v in enumerate(data.vertices):
+                    normal  = NTB[v.index][0]
+                    tangent = NTB[v.index][1]
+                    v_flip  = NTB[v.index][2]
+                    src_vi  = min(orig_idx_for_vi.get(vi, vi) if orig_idx_for_vi else vi, orig_vc_src - 1)
+
+                    # Colors first
+                    if color_count > 0:
+                        if SWOMT.export_vertex_colors or not _rows_ok:
+                            for ci in range(color_count):
+                                layer = bm.verts.layers.float_color.get(f"Color_{ci}")
+                                if layer is not None:
+                                    vertex_color = bm.verts[v.index][layer]
+                                    for c in vertex_color:
+                                        f.write(bp.uint8_norm(c))
+                                elif orig_colors and src_vi < len(orig_colors):
+                                    f.write(orig_colors[src_vi][ci * 4:ci * 4 + 4])
+                                else:
+                                    f.write(b'\x00' * 4)
+                        elif orig_colors and src_vi < len(orig_colors):
+                            f.write(orig_colors[src_vi])
+                        else:
+                            f.write(b'\x00' * (4 * color_count))
+
+                    f.write(bp.float(normal[0] * -1))
+                    f.write(bp.float(normal[1]))
+                    f.write(bp.float(normal[2]))
+                    f.write(bp.float(tangent[0] * -1))
+                    f.write(bp.float(tangent[1]))
+                    f.write(bp.float(tangent[2]))
+                    f.write(bp.float(v_flip))
+
+                    # UVs
+                    if mesh.uv_count > 0:
+                        if export_uvs:
+                            for ui in range(mesh.uv_count):
+                                u, v_uv = all_uvs[ui][v.index]
+                                if _uv_wide[ui]:
+                                    _u_raw = max(-32767, min(32767, int(round(u * _uv_u_divisor[ui]))))
+                                    _v_raw = max(-32767, min(32767, int(round(v_uv * _uv_v_divisor[ui]))))
+                                    f.write(pack('<h', _u_raw))
+                                    f.write(pack('<h', _v_raw))
+                                elif _uv_compact[ui]:
                                     f.write(bp.uv_unorm_u(max(0.0, min(1.0, u))))
                                     f.write(bp.uv_unorm_v(max(0.0, min(1.0, v_uv))))
                                 else:
@@ -2450,89 +3348,6 @@ class BlenderMeshExporter:
                         f.write(orig_trailing[src_vi])
                     elif trailing_per_vert > 0:
                         f.write(b'\x00' * trailing_per_vert)
-
-            else:
-                # float format (normal_type == 1 or 2).
-                # normal_type 1: color(4*cc) | normal(12f) | tangent(12f) | sign(4f) | UV(4*uv)
-                SWOMT = bpy.context.scene.SWOMT
-                higher_size = sum(
-                    mesh.lods[li].data_size
-                    for li in range(lod_index + 1, len(mesh.lods))
-                )
-                vert_count_unchanged = len(data.vertices) == lod.vertex_count
-                with open(SWOMT.AssetPath, 'rb') as orig_src:
-                    orig_file_bytes = orig_src.read()
-                orig_do  = unpack('<I', orig_file_bytes[lod.data_offset_file_pos:lod.data_offset_file_pos+4])[0]
-                orig_vob = unpack('<I', orig_file_bytes[lod.start_offset+lod.lod_field_offset+16:lod.start_offset+lod.lod_field_offset+20])[0]
-                abs_vob_src = orig_do + (orig_vob - higher_size)
-                orig_vc_src = unpack('<I', orig_file_bytes[lod.start_offset:lod.start_offset+4])[0]
-                ns = mesh.normals_stride
-
-                orig_colors = []
-                orig_uvs    = []
-                # color(4*cc) | normal(12) | tangent(12) | sign(4) | UV
-                color_off_in_stride = 0
-                uv_off_in_stride    = 4 * mesh.color_count + 12 + 12 + 4
-                # Detect compact UV encoding
-                uv_compact = False
-                if mesh.uv_count > 0 and orig_vc_src > 0:
-                    uv_compact = True
-                    for ni in range(orig_vc_src):
-                        raw_u = unpack('<h', orig_file_bytes[abs_vob_src + ni*ns + uv_off_in_stride : abs_vob_src + ni*ns + uv_off_in_stride + 2])[0]
-                        if abs(raw_u) > 8191:
-                            uv_compact = False
-                            break
-                for ni in range(orig_vc_src):
-                    off = abs_vob_src + ni * ns
-                    if mesh.color_count > 0:
-                        orig_colors.append(orig_file_bytes[off + color_off_in_stride:off + color_off_in_stride + 4 * mesh.color_count])
-                    if mesh.uv_count > 0:
-                        orig_uvs.append(orig_file_bytes[off + uv_off_in_stride:off + uv_off_in_stride + 4 * mesh.uv_count])
-
-                orig_idx_attr = data.attributes.get("mmb_vertex_order")
-                orig_idx_for_vi = ({vi: orig_idx_attr.data[vi].value for vi in range(len(data.vertices))}
-                                   if orig_idx_attr is not None else None)
-
-                for vi, v in enumerate(data.vertices):
-                    normal  = NTB[v.index][0]
-                    tangent = NTB[v.index][1]
-                    v_flip  = NTB[v.index][2]
-                    src_vi  = min(orig_idx_for_vi.get(vi, vi) if orig_idx_for_vi else vi, orig_vc_src - 1)
-
-                    # Colors first
-                    if mesh.color_count > 0:
-                        if SWOMT.export_vertex_colors and color_layer is not None:
-                            vertex_color = bm.verts[v.index][color_layer]
-                            for c in vertex_color:
-                                f.write(bp.uint8_norm(c))
-                        elif orig_colors and src_vi < len(orig_colors):
-                            f.write(orig_colors[src_vi])
-                        else:
-                            f.write(b'\x00' * (4 * mesh.color_count))
-
-                    f.write(bp.float(normal[0] * -1))
-                    f.write(bp.float(normal[1]))
-                    f.write(bp.float(normal[2]))
-                    f.write(bp.float(tangent[0] * -1))
-                    f.write(bp.float(tangent[1]))
-                    f.write(bp.float(tangent[2]))
-                    f.write(bp.float(v_flip))
-
-                    # UVs
-                    if mesh.uv_count > 0:
-                        if export_uvs:
-                            for ui in range(mesh.uv_count):
-                                u, v_uv = all_uvs[ui][v.index]
-                                if uv_compact:
-                                    f.write(bp.uv_unorm_u(max(0.0, min(1.0, u))))
-                                    f.write(bp.uv_unorm_v(max(0.0, min(1.0, v_uv))))
-                                else:
-                                    f.write(bp.int16_norm(max(-1.0, min(1.0, u))))
-                                    f.write(bp.int16_norm(max(-1.0, min(1.0, v_uv))))
-                        elif orig_uvs and src_vi < len(orig_uvs):
-                            f.write(orig_uvs[src_vi])
-                        else:
-                            f.write(b'\x00' * (4 * mesh.uv_count))
 
             bm.free()
 
@@ -2634,6 +3449,54 @@ asset : SkeletalMeshAsset = None
 BMI = BlenderMeshImporter
 BME = BlenderMeshExporter
 
+# A mesh the model holds with no geometry (removed: every vertex at the origin) is imported as an
+# object with no vertices (see scene_sync.empty_if_zeroed), by every import path.
+_import_mesh_as_stored = BlenderMeshImporter.import_mesh
+
+
+def _import_mesh(file, skeletal_mesh, mesh, lod_index=0):
+    obj = _import_mesh_as_stored(file, skeletal_mesh=skeletal_mesh, mesh=mesh, lod_index=lod_index)
+    try:
+        from . import scene_sync as _ss
+        _ss.empty_if_zeroed(obj, mesh)
+        obj[_ss.MESH_KEY] = mesh.name
+        # how many influences the source vertices use (the declaration may hold more lanes than the
+        # game uses for this model): new and generated geometry keeps to it
+        if mesh.mesh_bones and len(obj.vertex_groups):
+            _most = max((sum(1 for g in v.groups if g.weight > 0.0) for v in obj.data.vertices), default=0)
+            if _most:
+                obj["mmb_source_influence_limit"] = int(_most)
+        _ss.mark_imported(obj, file.getvalue(), mesh.lods[lod_index])
+    except Exception as _e:
+        print(f"[AFoPMT] {_e}")
+    return obj
+
+
+BlenderMeshImporter.import_mesh = staticmethod(_import_mesh)
+
+
+_import_skeleton_as_stored = BlenderMeshImporter.import_skeleton
+
+
+def _import_skeleton(skeletal_mesh):
+    arm = _import_skeleton_as_stored(skeletal_mesh)
+    try:
+        from . import scene_sync as _ss
+        _ss.record_bones(arm)                  # (what each bone was when read: see scene_sync.sync_skeleton)
+    except Exception as _e:
+        print(f"[AFoPMT] {_e}")
+    return arm
+
+
+BlenderMeshImporter.import_skeleton = staticmethod(_import_skeleton)
+
+_MOD_SUFFIX_RE = re.compile(r'^(.*?)(_MOD\d*)$')
+
+def _strip_mod_suffix(stem):
+    """'head_MOD' -> 'head', 'head_MOD1' -> 'head', 'head' -> 'head' (no change)."""
+    m = _MOD_SUFFIX_RE.match(stem)
+    return m.group(1) if m else stem
+
 @bpy.app.handlers.persistent
 def _on_load_post(filepath, *args, **kwargs):
     """Resets the asset when a .blend file is loaded, then re-loads it from the AssetPath if the file still exists."""
@@ -2648,37 +3511,71 @@ def _on_load_post(filepath, *args, **kwargs):
                 with open(path, 'rb') as f:
                     sk_mesh = SkeletalMeshAsset()
                     sk_mesh.parse(f)
-                    sk_mesh.name = Path(path).stem
+                    # AssetPath may be an exported '_MOD'; the armature in this
+                    # .blend was never renamed, so prefer its un-suffixed name if found.
+                    full_stem = Path(path).stem
+                    bare_stem = _strip_mod_suffix(full_stem)
+                    if bare_stem != full_stem and bpy.data.objects.get(bare_stem) is not None:
+                        sk_mesh.name = bare_stem
+                    else:
+                        sk_mesh.name = full_stem
                     asset = sk_mesh
+                _check_vert_pos_mmb(sk_mesh, path)
                 print(f"[AFoPMT] Loaded '{sk_mesh.name}' from '{path}'")
             except Exception as e:
                 print(f"[AFoPMT] Failed to Load '{path}': {e}")
             break
     except Exception as e:
         print(f"[AFoPMT] _on_load_post error: {e}")
+    try:
+        graph_ui.refresh(bpy.context)
+    except Exception as e:
+        print(f"[AFoPMT] graph objects: {e}")
+
+def _resolve_asset_name(new_path, old_asset):
+    """
+    Name a newly-parsed asset for `new_path`.
+
+    If the new filename is just the loaded asset's name plus a '_MOD' suffix, and the armature
+    for that asset still exists - keep the loaded asset's name so it still matches the exisitng armature.
+
+    Otherwise, derive the name from the path.
+    """
+    new_stem = Path(new_path).stem
+    if (old_asset is not None and old_asset.name
+            and _strip_mod_suffix(new_stem) == old_asset.name
+            and bpy.data.objects.get(old_asset.name) is not None):
+        return old_asset.name
+    return new_stem
+
 
 def _auto_load_mmb(self, context):
     path = self.AssetPath
     if not path or not os.path.isfile(path):
         return
     try:
+        global asset
+        new_name = _resolve_asset_name(path, asset)
         with open(path, 'rb') as file:
             sk_mesh = SkeletalMeshAsset()
             sk_mesh.parse(file)
-            sk_mesh.name = Path(path).stem
-            global asset
+            sk_mesh.name = new_name
             asset = sk_mesh
+        _check_vert_pos_mmb(sk_mesh, path)
     except Exception as e:
         print(f"MMB auto-load failed: {e}")
+        return
+    try:
+        graph_ui.on_asset_loaded(context); _extras_loaded(context)
+    except Exception as e:
+        print(f"[AFoPMT] graph objects: {e}")
 
 def _vert_count_changed():
-    """Return True if any imported LOD0 Blender object has a different vert count than the MMB."""
+    """Return True if any imported LOD Blender object has a different vert count than the MMB."""
     if asset is None:
         return False
     for m in asset.meshes:
         for li, lod in enumerate(m.lods):
-            if li != 0:
-                continue
             if lod.vertex_count == 0:
                 continue
             obj_name = lod.blender_obj_name or f"{m.name}_LOD{li}"
@@ -2686,6 +3583,41 @@ def _vert_count_changed():
             if obj is not None and len(obj.data.vertices) != 0 and len(obj.data.vertices) != lod.vertex_count:
                 return True
     return False
+
+def _check_vert_pos_mmb(sk_mesh, path: str):
+    """
+    Read LOD0 vertex positions for each mesh directly from the MMB file. (We assume that LODs 1-3 are zeroed)
+    If all positions for LOD0 are zero, zeroed_out_in_mmb = True
+    """
+    try:
+        merged = get_merged_mmb(path)
+    except Exception as e:
+        print(f"[AFoPMT] _check_vert_pos_mmb: could not open '{path}': {e}")
+        return
+
+    for mesh in sk_mesh.meshes:
+        if not mesh.lods:
+            continue
+        lod = mesh.lods[0]
+        if lod.vertex_count == 0:
+            continue
+        # a mesh with vertices and no faces in any LOD was removed (how the upstream tool removes one)
+        _pop = [l for l in mesh.lods if l.vertex_count > 0]
+        if _pop and all(l.index_count == 0 for l in _pop):
+            mesh.zeroed_out_in_mmb = True
+            continue
+        try:
+            raw = mesh.extract_mesh_file(merged)
+            positions = lod.get_vertex_positions(raw)
+            is_zeroed = all(
+                abs(x) < 1e-6 and abs(y) < 1e-6 and abs(z) < 1e-6
+                for x, y, z in positions
+            )
+        except Exception as e:
+            print(f"[AFoPMT] _check_vert_pos_mmb: error reading '{mesh.name}': {e}")
+            continue
+
+        mesh.zeroed_out_in_mmb = is_zeroed
 
 def _on_compute_normals_on_export_update(self, context):
     """Auto-enable export_normals when compute_normals_on_export is checked."""
@@ -2712,13 +3644,83 @@ def _on_export_uvs_update(self, context):
     if self.export_uvs:
         self.export_normals = True
 
+def _get_export_normals(self):
+    if _vert_count_changed():
+        return True
+    return self.get("export_normals", True)
+
+def _set_export_normals(self, value):
+    if _vert_count_changed():
+        return
+    old = self.get("export_normals", True)
+    self["export_normals"] = value
+    if old != value:
+        _on_export_normals_update(self, None)
+
+def _get_export_weights(self):
+    if _vert_count_changed():
+        return True
+    return self.get("export_weights", True)
+
+def _set_export_weights(self, value):
+    if not _vert_count_changed():
+        self["export_weights"] = value
+
+def _get_export_uvs(self):
+    if _vert_count_changed():
+        return True
+    return self.get("export_uvs", True)
+
+def _set_export_uvs(self, value):
+    if _vert_count_changed():
+        return
+    old = self.get("export_uvs", True)
+    self["export_uvs"] = value
+    if old != value:
+        _on_export_uvs_update(self, None)
+
 class SWOMTSettings(bpy.types.PropertyGroup):
     AssetPath: bpy.props.StringProperty(name="Asset Path", update=_auto_load_mmb)
-    overwrite_existing: bpy.props.BoolProperty(
-        name="Overwrite existing file",
+    export_unchanged: bpy.props.BoolProperty(
+        name="Write unchanged meshes too",
         default=False,
-        description="When checked, export overwrites the loaded file instead of creating a new _MOD file",
+        description="An export leaves alone every mesh whose object is exactly what the model file holds (it stays byte for byte as it is in the file). On: those are written again from the scene as well",
     )
+    scene_follows_export: bpy.props.BoolProperty(
+        name="Scene shows the export", default=True,
+        description="After an export, replace the exported objects with what the model now holds (read back "
+                    "from the file), so the scene matches the .mmb and its graph objects. The objects as they "
+                    "were are kept, hidden, in a '(before export)' collection")
+    # (no longer a choice: every export replaces the file and keeps a .bak of what it replaced)
+    overwrite_existing: bpy.props.BoolProperty(
+        name="Overwrite existing file", options={'HIDDEN'},
+        get=lambda self: True, set=lambda self, value: None,
+    )
+    texture_brightness: bpy.props.FloatProperty(
+        name="Converted texture brightness", default=1.0, min=0.1, max=2.0, soft_min=0.4, soft_max=1.2, precision=2,
+        description="Colour textures the tool converts for the game (PNG, JPG... to .dds or a game .png) are "
+                    "written this much brighter or darker, measured in light. 1 = as the image is. The game "
+                    "lights a pure white texture very brightly; 0.8 or so brings a drawing on white down. "
+                    "Your own image files are never changed, and .dds files you made yourself are used as they are")
+    textures_to_dds: bpy.props.BoolProperty(
+        name="Convert PNG / JPG textures to .dds",
+        description="Textures in your materials that aren't .dds (PNG, JPG, TGA...) are written as .dds files "
+                    "and the graph object points at those. Off: PNGs stay PNGs (colour ones through a copy in "
+                    "a game_png folder, converted so the game doesn't show them pale); other formats are still "
+                    "written as .dds",
+        default=True)
+    force_cloth_recook: bpy.props.BoolProperty(
+        name="Force cloth recook", default=False,
+        description="Make a small change that alters no geometry in every cloth piece of the .mcloth, so "
+                    "the game throws away its cached cloth mapping and builds it again")
+    sec_graph: bpy.props.BoolProperty(name="Graph objects", default=True)
+    sec_materials: bpy.props.BoolProperty(name="Materials", default=False)
+    sec_tools: bpy.props.BoolProperty(name="Tools", default=False)
+    sec_physics: bpy.props.BoolProperty(name="Dangle physics", default=False)
+    sec_config: bpy.props.BoolProperty(name="Game config", default=False)
+    pose_as_rest: bpy.props.BoolProperty(
+        name="Export pose as rest pose", default=False,
+        description="Write the armature's current pose into the exported model as its new rest pose")
     mesh_expanded: bpy.props.BoolVectorProperty(size=32, default=tuple([False]*32))
     bone_slots_expanded: bpy.props.BoolVectorProperty(size=32, default=tuple([False]*32))
     compute_normals_on_export: bpy.props.BoolProperty(
@@ -2729,14 +3731,15 @@ class SWOMTSettings(bpy.types.PropertyGroup):
     )
     export_normals: bpy.props.BoolProperty(
         name="Export Normals",
-        default=False,
         description="Write normals into the exported file. When unchecked, the original normals from the .mmb are preserved. Automatically forced on when vert count has changed.",
-        update=_on_export_normals_update,
+        get=_get_export_normals,
+        set=_set_export_normals,
     )
     export_weights: bpy.props.BoolProperty(
         name="Export Weights",
-        default=False,
         description="Write bone weights into the exported file. When unchecked, the original weights from the .mmb are preserved. Automatically forced on when vert count has changed.",
+        get=_get_export_weights,
+        set=_set_export_weights,
     )
     export_vertex_colors: bpy.props.BoolProperty(
         name="Export Vertex Colors",
@@ -2744,11 +3747,20 @@ class SWOMTSettings(bpy.types.PropertyGroup):
         description="Write vertex colors from Blender into the exported file. When unchecked, the original vertex colors from the .mmb are preserved.",
         update=_on_export_vertex_colors_update,
     )
+    cloth_donor_radius: bpy.props.FloatProperty(
+        name="Cloth Donor Radius",
+        default=0.05,
+        min=0.001,
+        soft_max=0.5,
+        precision=3,
+        subtype='DISTANCE',
+        description="Verts added to a '_CLOTH_RENDER' mesh inherit cloth behavior from the nearest original vertex within this distance.",
+    )
     export_uvs: bpy.props.BoolProperty(
         name="Export UVs",
-        default=False,
         description="Write UV coordinates from Blender into the exported file. When unchecked, the original UVs from the .mmb are preserved. Automatically forced on when vert count has changed.",
-        update=_on_export_uvs_update,
+        get=_get_export_uvs,
+        set=_set_export_uvs,
     )
     export_options_expanded: bpy.props.BoolProperty(
         name="Export Options",
@@ -2968,6 +3980,10 @@ class LoadMMB(bpy.types.Operator):
             sk_mesh.name = Path(SWOMT.AssetPath).stem
             global asset
             asset = sk_mesh
+        try:
+            graph_ui.on_asset_loaded(context); _extras_loaded(context)
+        except Exception as e:
+            print(f"[AFoPMT] graph objects: {e}")
 
         return {'FINISHED'}
 
@@ -3012,7 +4028,53 @@ class ExportLOD(bpy.types.Operator):
     def poll(cls,context):
         return asset is not None
 
-    def execute(self,context):
+    def execute(self, context):
+        # an object with several materials exports only its first material's faces into this mesh;
+        # then that object is replaced by what the model now holds
+        from . import scene_sync
+        try:
+            why = scene_sync.needs_full_export(asset, self.mesh_index, self.lod_index)
+        except Exception as e:
+            print(f"[AFoPMT] {e}")
+            why = None
+        if why:
+            # one LOD alone would leave the model and its graph objects short of what the scene shows
+            self.report({'INFO'}, f"Exporting the whole model: {why}")
+            return bpy.ops.object.export_all_lods()
+        handle = scene_sync.split_materials(asset)
+        name = asset.meshes[self.mesh_index].name
+        written = []
+        result = {'CANCELLED'}
+        try:
+            result = self._execute(context)
+            if result == {'FINISHED'}:
+                written = [w for w in scene_sync.collect_written(asset, only={name}) if w[1] == self.lod_index]
+                self._clusters(context, scene_sync)
+        finally:
+            scene_sync.unsplit(handle)
+        return result
+
+    def _clusters(self, context, scene_sync):
+        """Cluster data follows the LOD that was just written (see ExportAllLODs)."""
+        SWOMT = context.scene.SWOMT
+        try:
+            mod_file = _export_path(SWOMT.AssetPath, SWOMT.overwrite_existing)
+            _backup(mod_file)
+            if not os.path.isfile(mod_file):
+                return
+            scene_sync.fix_index_width(mod_file)
+            if True:
+                try:
+                    scene_sync.rebuild_cluster_data(mod_file, {self.mesh_index})
+                    return
+                except Exception as e:
+                    self.report({'WARNING'}, f"Cluster data not rebuilt ({e}); writing a plain LOD mesh instead")
+            scene_sync.drop_cluster_data(mod_file, {self.mesh_index})
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"Cluster data not updated: {e}")
+
+    def _execute(self,context):
         if bpy.context.active_object and bpy.context.active_object.mode == 'EDIT':
             for window in bpy.context.window_manager.windows:
                 for area in window.screen.areas:
@@ -3023,35 +4085,23 @@ class ExportLOD(bpy.types.Operator):
 
         SWOMT = context.scene.SWOMT
         src_path = SWOMT.AssetPath
-        mod_file = _mod_file_output(src_path, overwrite=SWOMT.overwrite_existing)
+        mod_file = _export_path(src_path, overwrite=SWOMT.overwrite_existing)
+        _backup(mod_file)
+        graph_snapshot = graph_ui.before_export(context, src_path)
 
         # Triangulate the Blender mesh before export so all faces are tris
         mesh = asset.meshes[self.mesh_index]
         lod  = mesh.lods[self.lod_index]
         lod_obj_name = lod.blender_obj_name or f"{mesh.name}_LOD{self.lod_index}"
         tri_obj = BME.find_object_by_name(lod_obj_name)
-
-        # Block export of LOD1-3 when vert count has changed. LOD0 is not streamed and exports correctly.
-        if self.lod_index > 0 and tri_obj is not None:
-            new_vc = len(tri_obj.data.vertices)
-            if new_vc != lod.vertex_count:
-                self.report({'ERROR'},
-                    f"Cannot export '{mesh.name}' LOD{self.lod_index}: vertex count changed "
-                    f"({lod.vertex_count} -> {new_vc}). Only LOD0 supports vertex count changes.")
-                return {'CANCELLED'}
+        original_data = {}
 
         if tri_obj:
-            BME._bake_parent_inverse(tri_obj)
-            BME._triangulate_object(tri_obj, compute_normals=context.scene.SWOMT.compute_normals_on_export)
-
-        # Validate weights before writing
-        unweighted_count = BME.find_unweighted_vertices(mesh, self.lod_index)
-        if unweighted_count:
-            self.report({'ERROR'},
-                        f"Export failed: {unweighted_count} unweighted vertice(s) in "
-                        f"'{mesh.name}' LOD{self.lod_index}. "
-                        f"Assign bone weights to all vertices before exporting.")
-            return {'CANCELLED'}
+            original_data = tri_obj.data
+            BME._triangulate_object(tri_obj,
+                                    compute_normals=context.scene.SWOMT.compute_normals_on_export)
+            from . import scene_sync as _ss
+            _ss.to_export_space(tri_obj, asset)
 
         try:
             BME._write_mod_file(
@@ -3059,27 +4109,1233 @@ class ExportLOD(bpy.types.Operator):
                 out_path=mod_file,
             )
         except Exception as e:
+            if tri_obj:
+                tri_obj.data = original_data
             self.report({'ERROR'}, f"Export failed: {e}")
             return {'CANCELLED'}
+        finally:
+            # Always restore the original mesh data so the user's mesh is untouched
+            if tri_obj:
+                export_data = tri_obj.data
+                tri_obj.data = original_data
+                if export_data != original_data:
+                    bpy.data.meshes.remove(export_data)
 
         # Apply header-level patches for every mesh
         for mesh in asset.meshes:
             BME._apply_header_patches(mod_file, mesh, asset, operator=self)
+
+        # Rewrite the paired .mcloth (if any) so the cloth vertex mapping matches this export
+        _export_mcloth_for_asset(mod_file, operator=self)
 
         # Apply staged file rename
         if asset.pending_file_rename_new:
             new_file = str(Path(mod_file).parent / (asset.pending_file_rename_new + '.mmb'))
             try:
                 os.replace(mod_file, new_file)
+                _mc_out = os.path.splitext(mod_file)[0] + '.mcloth'
+                if os.path.isfile(_mc_out):
+                    os.replace(_mc_out, os.path.splitext(new_file)[0] + '.mcloth')
             except Exception as e:
                 self.report({'ERROR'}, f"Failed to rename mod file: {e}")
                 return {'FINISHED'}
+            graph_ui.after_export(context, graph_snapshot, new_file, self)
             SWOMT.AssetPath = new_file
             self.report({'INFO'}, f"Exported -> {os.path.basename(new_file)}")
         else:
+            graph_ui.after_export(context, graph_snapshot, mod_file, self)
+            _follow_collection(mod_file)
             SWOMT.AssetPath = mod_file
 
         return {'FINISHED'}
+
+def _max_weights_for_mesh(mesh):
+    """Max bone influences per vertex that the mesh's vertex stride can store.
+    Mirrors the per-stride weight layouts in get_bone_weights/write_vertices."""
+    stride = mesh.vertex_stride
+    pos_length = 12 if mesh.position_type == 1 else 8
+    if stride == 12:
+        return 1   # 4x uint8 index, weight 1.0 on first index
+    if stride == 16:
+        return 1 if mesh.position_type == 1 else 2  # float pos: single index; int16 pos: 2 weights
+    if stride == 20:
+        return 2 if mesh.position_type == 1 else 4
+    if stride == 32:
+        # Layout B (>256 bone slots) holds 6; layout A holds 8 (C holds 12 but 8 is a safe cap).
+        return 6 if len(mesh.mesh_bones) > 256 else 8
+    if stride in (36, 40):
+        return 8
+    if stride == 44:
+        return 12
+    return max(1, (stride - pos_length) // 2)  # packed uint8 weight+index pairs
+
+def _limit_vertex_weights(obj, limit):
+    """Keep the highest vertex-group weights per vertex, removing the lowest and
+    normalizing the remaining. Returns the number of vertices that were trimmed."""
+    trimmed = 0
+    for v in obj.data.vertices:
+        entries = [(g.group, g.weight) for g in v.groups]
+        if len(entries) <= limit:
+            continue
+        entries.sort(key=lambda e: e[1], reverse=True)
+        for gi, _w in entries[limit:]:
+            obj.vertex_groups[gi].remove([v.index])
+        keep = entries[:limit]
+        total = sum(w for _gi, w in keep)
+        if total > 0:
+            for gi, w in keep:
+                obj.vertex_groups[gi].add([v.index], w / total, 'REPLACE')
+        trimmed += 1
+    return trimmed
+
+
+# --- .mcloth support ---
+# Format documentation and the pure reader/writer live in mcloth.py.
+# Below is only the Blender-side layer that collects vertex mappings from the
+# scene and drives mcloth.rewrite() after an mmb export.
+
+import logging
+logger = logging.getLogger("afop_mesh_tool")
+_lod_temps = []            # LOD objects an export made from LOD0, removed when it is over
+_baseline_file = [None]    # copy of the model as it was before the export in progress (cloth models)
+
+
+def _cloth_baseline(src_path):
+    """Sets (a path) or clears (None) the pre-export copy of the model."""
+    old = _baseline_file[0]
+    _baseline_file[0] = None
+    if old:
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+    if src_path and os.path.isfile(src_path):
+        import tempfile
+        fd, tmp = tempfile.mkstemp(suffix=".mmb", prefix="afop_before_")
+        os.close(fd)
+        shutil.copyfile(src_path, tmp)
+        _baseline_file[0] = tmp
+
+
+def _source_mmb_path(settings):
+    """The model an export copies from (upstream keeps a separate source path; here it is the loaded one)."""
+    return settings.AssetPath
+
+
+def _read_vertex_format(buffer, offset, vertex_format):
+    from . import decl_io
+    return decl_io.read_format(buffer, offset, vertex_format)
+
+
+def _sim_free_slot_flags_old(orig_vc):
+    """[bool]*orig_vc: True where the source .mcloth marks the sim vert FREE
+    (simulating). Used to hand reused slots to new verts free-first. None when
+    the mcloth is unavailable."""
+    try:
+        src = mcloth.source_path(bpy.context.scene.SWOMT.AssetPath) if mcloth else None
+        if not src:
+            return None
+        with open(src, 'rb') as f:
+            d = f.read()
+        stream_end = unpack('<I', d[16:20])[0]
+        off = 20
+        while off + 8 <= stream_end:
+            tag, size = unpack('<II', d[off:off + 8])
+            if (tag & 0xFFFF) == mcloth.T_SIM_REST:
+                pay = d[off + 8:off + size]
+                if len(pay) >= orig_vc * 16:
+                    return [unpack('<f', pay[i*16+12:i*16+16])[0] == 0.0
+                            for i in range(orig_vc)]
+                return None
+            off += size
+    except Exception:
+        pass
+    return None
+
+
+def _export_mcloth_for_asset_old(out_mmb_path, operator=None):
+    """
+    After the mmb has been exported, remap the paired .mcloth for every cloth
+    render mesh LOD object present in the scene and write it next to the
+    exported mmb. No-op when the asset has no _CLOTH_RENDER meshes.
+    """
+    cloth_meshes = [m for m in asset.meshes if m.name.endswith('_CLOTH_RENDER')]
+    if not cloth_meshes:
+        return
+    if mcloth is None:
+        if operator:
+            operator.report({'WARNING'},
+                "mcloth.py is missing - cloth vertex mapping was NOT updated. "
+                "Restart Blender to let the plugin download it.")
+        return
+    SWOMT = bpy.context.scene.SWOMT
+    src_path = mcloth.source_path(SWOMT.AssetPath)
+    if src_path is None:
+        if operator:
+            operator.report({'WARNING'},
+                "Asset has cloth meshes but no paired .mcloth file was found - "
+                "cloth vertex mapping was NOT updated.")
+        return
+    with open(src_path, 'rb') as f:
+        data = f.read()
+    try:
+        _stream_end, blocks = mcloth.parse_blocks(data)
+    except ValueError as e:
+        if operator:
+            operator.report({'WARNING'}, f"Could not parse '{os.path.basename(src_path)}': {e}")
+        return
+
+    remaps = {}
+    gen_info = {} # block_name -> (obj, lod, li) for slot exports with appended verts
+    for mesh in cloth_meshes:
+        for li, lod in enumerate(mesh.lods):
+            obj_name = lod.blender_obj_name or f"{mesh.name}_LOD{li}"
+            obj = bpy.data.objects.get(obj_name)
+            if obj is None or len(obj.data.vertices) == 0:
+                continue
+            block_name = mesh.name if li == 0 else f"{mesh.name}_LOD{li}"
+            if block_name not in blocks:
+                continue
+            slot_vc = getattr(lod, 'exported_slot_identity', 0)
+            if slot_vc:
+                # Slot-preserving export: original indices kept, keep every row.
+                # Appended vertices with a driven source vertex (generated LODs)
+                # additionally get COMPUTED rows below - the row values are a
+                # pure function of (rest position/normal/tangent, sim triangle).
+                remaps[block_name] = (slot_vc, block_name,
+                                      {i: i for i in range(slot_vc)})
+                # Register for row synthesis whenever appended slots exist:
+                # generated LODs, added verts, seam splits, custom meshes.
+                if slot_vc > getattr(lod, 'exported_append_base', slot_vc):
+                    gen_info[block_name] = (obj, lod, li)
+                continue
+            # Renumbered fallback (non-slot exports).
+            # Generated LODs carry LOD0-based mmb_vertex_order values, so their rows must be pulled
+            # from LOD0's block (see GenerateLODs).
+            src_li = obj.get('mmb_lod_source', li)
+            src_block = mesh.name if src_li == 0 else f"{mesh.name}_LOD{src_li}"
+            if src_block not in blocks:
+                continue
+            new_vc = len(obj.data.vertices)
+            attr = obj.data.attributes.get('mmb_vertex_order')
+            old_to_new = {}
+            if attr is not None:
+                for vi in range(new_vc):
+                    ov = attr.data[vi].value
+                    if ov not in old_to_new:
+                        old_to_new[ov] = vi
+            else:
+                # No mapping attribute (fully replaced mesh): fall back to identity
+                old_to_new = {i: i for i in range(new_vc)}
+            remaps[block_name] = (new_vc, src_block, old_to_new)
+
+    # Sim-section sync: BUDGET REUSE. New sim verts occupy reused
+    # (deleted) slots, so counts never change; the mcloth gets a value-only
+    # rewrite (positions, donor rows, tri mirror, rewritten constraint
+    # rows). Move and inert-delete stay on the verbatim passthrough.
+    # Count growth is engine-unstable and no longer produced by the
+    # exporter; the legacy grown-count path remains as a fallback.
+    # Source-asset baseline: a driven RENDER vert's in-game position is
+    # reconstructed from its ROW (relative to the sim triangle), NOT the mmb
+    # rest position - so moving a render vert without re-encoding its row
+    # snaps it back in-game. Used below to find moved render verts (their rows
+    # are recomputed). Moved SIM verts are handled separately - the render
+    # follows the cage there, so their rows stay vanilla.
+    _src_bytes = _src_asset = None
+    try:
+        with open(SWOMT.AssetPath, 'rb') as _sf:
+            _src_bytes = _sf.read()
+        _src_asset = SkeletalMeshAsset()
+        _src_asset.parse(io.BytesIO(_src_bytes))
+    except Exception as _se:
+        print(f"[AFoPMT] moved-vert baseline unavailable: {_se}")
+        _src_asset = None
+
+    sim_arg = None
+    sim_reuse_arg = None
+    sim_move_arg = None  # (new_sim_positions, moved_slot_set) for a sim move
+    sim_fix = None # (valid_tri_set_or_None, reused_vert_set) for render-row fix
+    try:
+        with open(out_mmb_path, 'rb') as f:
+            _nb = f.read()
+        _na = SkeletalMeshAsset()
+        _na.parse(io.BytesIO(_nb))
+        _sims = [m for m in _na.meshes if m.name.endswith('_CLOTH_SIM')]
+        if len(_sims) == 1:
+            _sm = _sims[0]
+            _sp = mcloth.mmb_lod_float_positions(_nb, _sm, 0)
+            _st = mcloth.mmb_lod_u16_tris(_nb, _sm, 0)
+            _mem = next((m for m in asset.meshes
+                         if m.name.endswith('_CLOTH_SIM') and m.lods), None)
+            _reused = (getattr(_mem.lods[0], 'exported_sim_reused', set())
+                       if _mem else set())
+            _valid = (getattr(_mem.lods[0], 'exported_sim_valid_tris', None)
+                      if _mem else None)
+            # Grown counts (mismatched .mmb/.mcloth pair fallback): appended
+            # vert slots join the exclusion set so unzoned vanilla rows never
+            # silently re-attach onto appended sim (same policy as reuse
+            # mode; riding new sim is a zone opt-in).
+            _ovc0, _otc0 = mcloth.sim_counts(data)
+            _appended_v = (set(range(_ovc0, len(_sp)))
+                           if _sp is not None and _ovc0 is not None
+                           and len(_sp) > _ovc0 else set())
+            # A sim MOVE (positions changed, topology same) refreshes the
+            # sim-section values (0x110b positions + rest lengths/tethers of
+            # the moved verts). This keeps the mcloth sim rest state matching
+            # the moved mmb geometry AND - because it changes the sim-section
+            # bytes - forces the engine to re-cook the render->sim mapping, so
+            # render-vertex edits in the same export take effect (otherwise
+            # they are cached against the old fabric and ignored in-game).
+            # The render rows themselves stay VANILLA: the render follows the
+            # reshaped cage via its stored coefficients. The moved-slot set is
+            # recorded during _write_mod_file (the source bytes are intact
+            # there - the exported mmb may overwrite the source in a chained
+            # _MOD export, so a post-hoc position compare would see nothing).
+            _moved = (getattr(_mem.lods[0], 'exported_sim_moved', set())
+                      if _mem else set())
+            # Render rows riding deleted/rebuilt sim triangles stretch: when the
+            # sim was exported this session, re-attach or release them below.
+            if _st is not None and _valid is not None and (
+                    _reused or _appended_v or len(_valid) < len(_st)):
+                sim_fix = (set(_valid), set(_reused) | _appended_v)
+            if _sp is not None and _st is not None and _reused:
+                _tb = b''.join(pack('<HHH', *t) for t in _st)
+                sim_reuse_arg = (_sp, _tb, set(_reused))
+                print(f"[AFoPMT] sim budget reuse: {len(_reused)} slot(s) "
+                      f"rewritten in place (counts unchanged)")
+                if operator:
+                    operator.report({'INFO'},
+                        f"New _CLOTH_SIM vertices reuse {len(_reused)} deleted "
+                        f"slot(s); constraints rewritten in place.")
+            elif _sp is not None and _st is not None:
+                if _ovc0 is None or len(_sp) != _ovc0 or len(_st) != _otc0:
+                    _tb = b''.join(pack('<HHH', *t) for t in _st)
+                    sim_arg = (_sp, _tb)
+                    print(f"[AFoPMT] sim section: {_ovc0}->{len(_sp)} verts, "
+                          f"{_otc0}->{len(_st)} tris (rewriting count fields + tables)")
+                    if operator:
+                        operator.report({'WARNING'},
+                            "Sim vertex/triangle count changed - this is known "
+                            "to be unstable in-game. Use delete+add so new "
+                            "geometry reuses the freed slots instead.")
+                elif _moved:
+                    sim_move_arg = (_sp, _moved)
+                    print(f"[AFoPMT] sim move: {len(_moved)} vert(s) moved; "
+                          f"refreshing sim rest state (positions + rest "
+                          f"lengths) to re-cook the cloth mapping")
+        elif len(_sims) > 1:
+            print("[AFoPMT] sim section: multiple _CLOTH_SIM meshes - skipping "
+                  "sim rewrite (unsupported)")
+    except Exception as e:
+        print(f"[AFoPMT] sim section pass skipped: {e}")
+        sim_arg = None
+        sim_reuse_arg = None
+        sim_move_arg = None
+
+    # ZONE_* vertex groups on any imported cloth object mean rows may need
+    # re-assignment even without a sim/render edit.
+    _zones_present = False
+    for _zm in asset.meshes:
+        if not (_zm.name.endswith('_CLOTH_RENDER')
+                or _zm.name.endswith('_CLOTH_SIM')):
+            continue
+        for _zl in _zm.lods:
+            _zo = bpy.data.objects.get(_zl.blender_obj_name or "")
+            if _zo is not None and any(g.name.startswith('ZONE_')
+                                       for g in _zo.vertex_groups):
+                _zones_present = True
+                break
+        if _zones_present:
+            break
+
+    if not remaps and sim_arg is None and sim_reuse_arg is None \
+            and sim_move_arg is None and sim_fix is None \
+            and not _zones_present:
+        # Nothing to remap (render unedited), no sim edit and no zone
+        # assignments. Emit a verbatim copy so the exported mmb still ships
+        # with a matched .mcloth pair.
+        with open(os.path.splitext(out_mmb_path)[0] + '.mcloth', 'wb') as f:
+            f.write(data)
+        return
+
+    # Read sim geometry + new render geometry from the exported mmb: used to
+    # rebind heights (moved vertices) and to build full rows for appended
+    # vertices (generated LODs, added verts, seam splits, custom meshes).
+    rebind = {}
+    computed = {}
+    mmb_color_patches = []
+    try:
+        with open(out_mmb_path, 'rb') as f:
+            new_bytes = f.read()
+        new_asset = SkeletalMeshAsset()
+        new_asset.parse(io.BytesIO(new_bytes))
+        for mesh in cloth_meshes:
+            sim_name = mesh.name[:-len('_RENDER')] + '_SIM'
+            new_render = next((m for m in new_asset.meshes if m.name == mesh.name), None)
+            new_sim = next((m for m in new_asset.meshes if m.name == sim_name), None)
+            if new_render is None or new_sim is None or not new_sim.lods:
+                continue
+            sim_verts = mcloth.mmb_lod_float_positions(new_bytes, new_sim, 0)
+            sim_tris = mcloth.mmb_lod_u16_tris(new_bytes, new_sim, 0)
+            if sim_verts is None or sim_tris is None:
+                continue
+
+            # ZONE ASSIGNMENTS: vertex groups named 'ZONE_*' painted on
+            # BOTH the sim object and render objects pair regions - a
+            # zoned render vert only binds to sim tris whose 3 verts all
+            # carry a matching zone; a zoned vert with no candidate tris
+            # releases to skinning. Unzoned verts keep default behavior.
+            def _grid_of(points, cell):
+                g = {}
+                for i, p in enumerate(points):
+                    g.setdefault((int(p[0] / cell), int(p[1] / cell),
+                                  int(p[2] / cell)), []).append(i)
+                def nearest(p, maxd):
+                    c = (int(p[0] / cell), int(p[1] / cell),
+                         int(p[2] / cell))
+                    rng = int(maxd / cell) + 1
+                    best, bd = None, maxd * maxd
+                    for dx in range(-rng, rng + 1):
+                        for dy in range(-rng, rng + 1):
+                            for dz in range(-rng, rng + 1):
+                                for i in g.get((c[0]+dx, c[1]+dy, c[2]+dz),
+                                               ()):
+                                    q = points[i]
+                                    d = ((p[0]-q[0])**2 + (p[1]-q[1])**2
+                                         + (p[2]-q[2])**2)
+                                    if d < bd:
+                                        bd, best = d, i
+                    return best
+                return nearest
+
+            def _obj_zone_verts(o):
+                zg = {g.index: g.name for g in o.vertex_groups
+                      if g.name.startswith('ZONE_')}
+                if not zg:
+                    return None
+                out = []
+                for v in o.data.vertices:
+                    zs = frozenset(zg[ge.group] for ge in v.groups
+                                   if ge.group in zg and ge.weight > 0)
+                    # FILE space: Blender x is negated on import/export
+                    out.append(((-v.co[0], v.co[1], v.co[2]), zs))
+                return out
+
+            zone_tris = {}
+            _zone_lookups = {} # li -> callable(pos)->frozenset
+            _lod0_zone_fn = None
+            _smesh_mem = next((m for m in asset.meshes
+                               if m.name == sim_name and m.lods), None)
+            sim_obj = None
+            if _smesh_mem:
+                _sn = (_smesh_mem.lods[0].blender_obj_name
+                       or f"{sim_name}_LOD0")
+                sim_obj = bpy.data.objects.get(_sn)
+            if sim_obj is not None:
+                _szv = _obj_zone_verts(sim_obj)
+                if _szv:
+                    _sfind = _grid_of(sim_verts, 0.002)
+                    _slot_zones = {}
+                    for p, zs in _szv:
+                        if not zs:
+                            continue
+                        s = _sfind(p, 0.002)
+                        if s is not None:
+                            _slot_zones[s] = _slot_zones.get(
+                                s, frozenset()) | zs
+                    for t, tri in enumerate(sim_tris):
+                        zs = None
+                        for v in tri:
+                            vz = _slot_zones.get(v, frozenset())
+                            zs = vz if zs is None else (zs & vz)
+                        for z in (zs or ()):
+                            zone_tris.setdefault(z, set()).add(t)
+                    if zone_tris:
+                        _zmsg = ", ".join(f"{z} ({len(ts)} sim tris)"
+                                          for z, ts in zone_tris.items())
+                        print(f"[AFoPMT] {sim_name}: cloth zones {_zmsg}")
+                        if operator:
+                            operator.report({'INFO'},
+                                            f"Cloth zones active: {_zmsg}")
+                    elif operator:
+                        operator.report({'WARNING'},
+                            "ZONE_ groups found on the sim mesh but no sim "
+                            "triangle has ALL 3 vertices zoned - zones are "
+                            "inactive. Paint whole triangles (including "
+                            "anchor verts).")
+
+            def _make_zone_fn(zone_pts):
+                pts = [p for p, _zs in zone_pts]
+                zss = [zs for _p, zs in zone_pts]
+                rad = max(SWOMT.cloth_donor_radius, 1e-4)
+                find = _grid_of(pts, rad)
+                def fn(p):
+                    i = find(p, rad)
+                    return zss[i] if i is not None else frozenset()
+                return fn
+
+            if not zone_tris and operator:
+                for _lz in range(len(mesh.lods)):
+                    _ozn = (mesh.lods[_lz].blender_obj_name
+                            or f"{mesh.name}_LOD{_lz}")
+                    _oz = bpy.data.objects.get(_ozn)
+                    if _oz is not None and any(
+                            g.name.startswith('ZONE_')
+                            for g in _oz.vertex_groups):
+                        operator.report({'WARNING'},
+                            "ZONE_ groups found on the render mesh but the "
+                            "sim mesh has no matching zones (not imported, "
+                            "or no ZONE_ groups) - zones are inactive.")
+                        break
+
+            if zone_tris:
+                for li in range(len(new_render.lods)):
+                    _on = (mesh.lods[li].blender_obj_name
+                           or f"{mesh.name}_LOD{li}") \
+                        if li < len(mesh.lods) else None
+                    _ro = bpy.data.objects.get(_on) if _on else None
+                    _zv = _obj_zone_verts(_ro) if _ro is not None else None
+                    if _zv is not None:
+                        _zone_lookups[li] = _make_zone_fn(_zv)
+                        if li == 0:
+                            _lod0_zone_fn = _zone_lookups[0]
+                for li in range(len(new_render.lods)):
+                    if li not in _zone_lookups and _lod0_zone_fn is not None:
+                        _zone_lookups[li] = _lod0_zone_fn
+
+            # Original render positions per LOD (moved-driven-vert baseline).
+            _orig_rpos = {}
+            if _src_asset is not None:
+                try:
+                    _orm = next((m for m in _src_asset.meshes
+                                 if m.name == mesh.name), None)
+                    if _orm is not None:
+                        for _li3 in range(len(_orm.lods)):
+                            _op3 = mcloth.mmb_lod_float_positions(
+                                _src_bytes, _orm, _li3)
+                            if _op3:
+                                _orig_rpos[_li3] = _op3
+                except Exception as _oe:
+                    print(f"[AFoPMT] moved-vert baseline skipped: {_oe}")
+                    _orig_rpos = {}
+
+            _zone_moved_total = 0
+            for li in range(len(new_render.lods)):
+                block_name = mesh.name if li == 0 else f"{mesh.name}_LOD{li}"
+                if block_name not in remaps:
+                    if (sim_fix is None and _zone_lookups.get(li) is None) \
+                            or block_name not in blocks:
+                        continue
+                    # Sim was edited (or zones re-assign rows) but this render
+                    # LOD wasn't exported: give it an identity remap so its
+                    # stale rows can be fixed too.
+                    _bb0 = blocks[block_name]
+                    _h0 = _bb0['chunks'][mcloth.T_HEADER][0]
+                    _vc0 = unpack('<I', data[_h0 + 8:_h0 + 12])[0]
+                    _i0, _s0 = _bb0['chunks'][mcloth.T_INDICES]
+                    _n0 = (_s0 - 8) // 4
+                    _six0 = unpack(f'<{_n0}I', data[_i0 + 8:_i0 + _s0])
+                    remaps[block_name] = (_vc0, block_name,
+                                          {ov: ov for ov in _six0})
+                pos = mcloth.mmb_lod_float_positions(new_bytes, new_render, li)
+                if pos is None:
+                    continue
+                rebind[block_name] = (sim_verts, sim_tris, pos)
+
+                # Sim-edit row fix: rows whose sim triangle was deleted
+                # (phantom) or rebuilt (touches a reused slot) would
+                # STRETCH. Re-attach them to the nearest surviving tri
+                # when close enough, otherwise release them to skinning
+                # (the mapping shader treats absent rows as skinned).
+                _fix_rows = {}
+                _zone_of = _zone_lookups.get(li)
+
+                def _zone_cand(p, default):
+                    """Candidate sim tris for a render vert at p: the union
+                    of its zones' tris when zoned, else `default` (None =
+                    unrestricted). Caller intersects with its valid set."""
+                    if _zone_of is None or not zone_tris:
+                        return default
+                    zs = _zone_of(p)
+                    if not zs:
+                        return default
+                    c = set()
+                    for z in zs:
+                        c |= zone_tris.get(z, set())
+                    return c
+
+                _zone_gate = bool(zone_tris) and _zone_of is not None
+                if sim_fix is not None or _zone_gate:
+                    if sim_fix is not None:
+                        _valid_t, _reused_v = sim_fix
+                    else:
+                        _valid_t = set(range(len(sim_tris)))
+                        _reused_v = set()
+                    # Unzoned vanilla rows only re-attach to SURVIVING
+                    # original tris - never silently onto new/rebuilt sim
+                    # (riding a new sim region is a zone opt-in).
+                    _surv_t = ({t for t in _valid_t
+                                if t < len(sim_tris) and all(
+                                    v not in _reused_v for v in sim_tris[t])}
+                               if _reused_v else _valid_t)
+                    _bb = blocks[block_name]
+                    _i3, _s3 = _bb['chunks'][mcloth.T_INDICES]
+                    _nB = (_s3 - 8) // 4
+                    _six = unpack(f'<{_nB}I', data[_i3 + 8:_i3 + _s3])
+                    _t3 = _bb['chunks'][mcloth.T_TRI][0] + 8
+                    _o2n = remaps[block_name][2]
+                    _ntb = mcloth.mmb_lod_normals_tangents(new_bytes, new_render, li)
+                    _rad = SWOMT.cloth_donor_radius
+                    _re = _rel = _zmoved = 0
+                    for _r, _ov in enumerate(_six):
+                        _ti = unpack('<H', data[_t3 + _r*2:_t3 + _r*2 + 2])[0]
+                        _nv = _o2n.get(_ov)
+                        _zs = (_zone_of(pos[_nv]) if _zone_gate
+                               and _nv is not None and _nv < len(pos)
+                               else frozenset())
+                        _struct_bad = (
+                            _ti >= len(sim_tris) or _ti not in _valid_t
+                            or any(v in _reused_v for v in sim_tris[_ti]))
+                        # zones are AUTHORITATIVE assignments: a zoned vert
+                        # riding an out-of-zone tri is re-attached into its
+                        # zone (no radius cap - painting it means binding it)
+                        _zone_bad = bool(_zs) and not any(
+                            _ti in zone_tris.get(z, ()) for z in _zs)
+                        if not (_struct_bad or _zone_bad):
+                            continue
+                        if _nv is None:
+                            continue
+                        del _o2n[_ov]
+                        if _ntb is None or _nv >= len(pos):
+                            _rel += 1
+                            continue
+                        if _zs:
+                            _cand = set()
+                            for z in _zs:
+                                _cand |= zone_tris.get(z, set())
+                            _cand &= _valid_t
+                        else:
+                            _cand = _surv_t
+                        if not _cand:
+                            _rel += 1
+                            continue
+                        _ti2, _dist = mcloth.nearest_tri_dist(
+                            sim_verts, sim_tris, pos[_nv], valid=_cand)
+                        if _ti2 is None or (not _zs and _dist > _rad):
+                            _rel += 1
+                            continue
+                        _vals = mcloth.compute_row_values(
+                            sim_verts, sim_tris, _ti2,
+                            pos[_nv], _ntb[_nv][0], _ntb[_nv][1])
+                        if _vals is None:
+                            _rel += 1
+                            continue
+                        _fix_rows[_nv] = _vals
+                        _re += 1
+                        _zmoved += int(_zone_bad and not _struct_bad)
+                    _zone_moved_total += _zmoved
+                    if _re or _rel:
+                        print(f"[AFoPMT] {block_name}: sim-edit row fix: "
+                              f"{_re} re-attached ({_zmoved} by zone), "
+                              f"{_rel} released to skinning")
+                    if _fix_rows:
+                        computed[block_name] = sorted(_fix_rows.items())
+
+                # MOVED RENDER VERTS: a driven vert's in-game position is
+                # reconstructed from its ROW (sim tri + bary foot +
+                # height + normal/tangent), NOT from the mmb rest
+                # position. The height is rebound on every export, but an
+                # IN-PLANE move kept the vanilla bary foot and snapped
+                # back in-game. Recompute the full row of every claimed
+                # RENDER vert whose exported position moved. (Moved SIM
+                # verts are deliberately NOT handled here - the render is
+                # meant to follow the reshaped sim cage.)
+                _opos = _orig_rpos.get(li)
+                _ntb2 = mcloth.mmb_lod_normals_tangents(new_bytes,
+                                                        new_render, li)
+                if _opos is not None and _ntb2 is not None:
+                    _bb2 = blocks[block_name]
+                    _i4, _s4 = _bb2['chunks'][mcloth.T_INDICES]
+                    _n4 = (_s4 - 8) // 4
+                    _six2 = unpack(f'<{_n4}I', data[_i4 + 8:_i4 + _s4])
+                    _t4 = _bb2['chunks'][mcloth.T_TRI][0] + 8
+                    _o2n2 = remaps[block_name][2]
+                    _done = dict(computed.get(block_name, []))
+                    _valid2 = sim_fix[0] if sim_fix else None
+                    _mvd = {}
+                    for _r2, _ov2 in enumerate(_six2):
+                        _nv2 = _o2n2.get(_ov2)
+                        if (_nv2 is None or _nv2 in _done
+                                or _ov2 >= len(_opos) or _nv2 >= len(pos)
+                                or _nv2 >= len(_ntb2)):
+                            continue
+                        _q0 = _opos[_ov2]
+                        _p0 = pos[_nv2]
+                        if ((_p0[0]-_q0[0])**2 + (_p0[1]-_q0[1])**2
+                                + (_p0[2]-_q0[2])**2) <= 2.5e-9:  # 0.05mm
+                            continue
+                        _ti4 = unpack('<H', data[_t4+_r2*2:_t4+_r2*2+2])[0]
+                        if _ti4 >= len(sim_tris):
+                            continue
+                        _vals2 = mcloth.compute_row_values(
+                            sim_verts, sim_tris, _ti4,
+                            _p0, _ntb2[_nv2][0], _ntb2[_nv2][1])
+                        # moved far off its tri: re-attach (zone-aware)
+                        if _vals2 is not None \
+                                and not mcloth.bary_within(_vals2):
+                            _cand2 = _zone_cand(_p0, _valid2)
+                            _ti5 = mcloth.nearest_tri(
+                                sim_verts, sim_tris, _p0, valid=_cand2)
+                            if _ti5 is not None and _ti5 != _ti4:
+                                _v5 = mcloth.compute_row_values(
+                                    sim_verts, sim_tris, _ti5,
+                                    _p0, _ntb2[_nv2][0], _ntb2[_nv2][1])
+                                if _v5 is not None:
+                                    _vals2 = _v5
+                        if _vals2 is not None:
+                            # replace the vanilla row: drop it from the remap
+                            # so the computed row wins (same as the fix pass)
+                            del _o2n2[_ov2]
+                            _mvd[_nv2] = _vals2
+                    if _mvd:
+                        _done.update(_mvd)
+                        computed[block_name] = sorted(_done.items())
+                        print(f"[AFoPMT] {block_name}: recomputed rows for "
+                              f"{len(_mvd)} moved render vert(s)")
+
+                # Computed rows for appended slots. Three sources of binding:
+                #   1. a driven mmb_vertex_order source vertex (edited/generated
+                #      meshes) - inherit its sim triangle;
+                #   2. no usable source (custom from-scratch meshes, attribute
+                #      interpolation noise) - inherit driven status, triangle
+                #      AND mask/blend colors from the NEAREST ORIGINAL vertex
+                #      (the orphan slots 0..append_base carry the originals);
+                #   3. vanilla rules: overlapping twins of driven verts and
+                #      mask-flagged verts get rows too.
+                # Row values are always computed from the vertex's own exported
+                # geometry; colors are patched into the mmb where computed.
+                gi = gen_info.get(block_name)
+                if gi is None:
+                    continue
+                obj, lod_mem, li_ = gi
+                append_sources = getattr(lod_mem, 'exported_append_sources', {})
+                append_base = getattr(lod_mem, 'exported_append_base', 0)
+                slot_total = getattr(lod_mem, 'exported_slot_identity', 0)
+                src_li = obj.get('mmb_lod_source', li_)
+                src_block = mesh.name if src_li == 0 else f"{mesh.name}_LOD{src_li}"
+                nt = mcloth.mmb_lod_normals_tangents(new_bytes, new_render, li_)
+                if nt is None or slot_total <= append_base:
+                    continue
+
+                def _tri_map(bname):
+                    bb = blocks[bname]
+                    i3, s3 = bb['chunks'][mcloth.T_INDICES]
+                    nB = (s3 - 8) // 4
+                    six = unpack(f'<{nB}I', data[i3 + 8:i3 + s3])
+                    t3 = bb['chunks'][mcloth.T_TRI][0] + 8
+                    return {ov: unpack('<H', data[t3 + r * 2:t3 + r * 2 + 2])[0]
+                            for r, ov in enumerate(six)}
+
+                src_tri = _tri_map(src_block) if src_block in blocks else {}
+                own_tri = (src_tri if src_block == block_name
+                           else _tri_map(block_name))
+                colors = mcloth.mmb_lod_color_bytes(new_bytes, new_render, li_)
+                attr_present = obj.data.attributes.get('mmb_vertex_order') is not None
+                # Donor color patching is the fallback for meshes without
+                # authored cloth colors. With 'Export Vertex Colors' checked the
+                # user's own colors are already in the file - leave them alone,
+                # and let their mask also decide driven status: verts painted
+                # black get no row at all (vanilla non-driven verts have no
+                # rows - the engine honors driven status, not just blend 0).
+                # Vanilla rule: non-driven flag is EXACTLY 0; driven runs
+                # 18..255 - so only flag 0 opts out.
+                donor_colors = None if SWOMT.export_vertex_colors else colors
+                user_mask = SWOMT.export_vertex_colors and colors is not None
+
+                # Spatial grid over the original (orphan) vertices for
+                # nearest-original lookups.
+                _MAXD = SWOMT.cloth_donor_radius # inherit nothing beyond this
+                _CELL = max(0.02, _MAXD / 2.0)   # keep the probe loop bounded
+                grid = {}
+                for v in range(min(append_base, len(pos))):
+                    p = pos[v]
+                    grid.setdefault((int(p[0] / _CELL), int(p[1] / _CELL),
+                                     int(p[2] / _CELL)), []).append(v)
+
+                def _nearest_original(p):
+                    cx, cy, cz = int(p[0] / _CELL), int(p[1] / _CELL), int(p[2] / _CELL)
+                    rng = int(_MAXD / _CELL) + 1
+                    best, bd = None, _MAXD * _MAXD
+                    for dx in range(-rng, rng + 1):
+                        for dy in range(-rng, rng + 1):
+                            for dz in range(-rng, rng + 1):
+                                for v in grid.get((cx + dx, cy + dy, cz + dz), ()):
+                                    q = pos[v]
+                                    d = ((p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2
+                                         + (p[2] - q[2]) ** 2)
+                                    if d < bd:
+                                        bd, best = d, v
+                    return best
+
+                _valid_tris = sim_fix[0] if sim_fix else None
+                _reused_vv = sim_fix[1] if sim_fix else ()
+
+                def _syn_cand(slot):
+                    """Candidate tris for a synthesized row: zone tris when
+                    the vert is zoned (new geometry may ride new sim), else
+                    the full valid set (None = all)."""
+                    c = _zone_cand(pos[slot], None)
+                    if c is None:
+                        return _valid_tris
+                    return (c & _valid_tris) if _valid_tris is not None else c
+
+                def _computed_row(slot, ti):
+                    cand = _syn_cand(slot)
+                    # A source tri that was deleted, rebuilt, or outside the
+                    # vert's zone can't be inherited: swap to the nearest
+                    # candidate tri up front.
+                    _bad_ti = (ti >= len(sim_tris)
+                               or (cand is not None and ti not in cand)
+                               or (sim_fix and (ti not in _valid_tris
+                                   or any(v in _reused_vv
+                                          for v in sim_tris[ti]))))
+                    if _bad_ti:
+                        if cand is not None and not cand:
+                            return None, False
+                        ti = mcloth.nearest_tri(sim_verts, sim_tris, pos[slot],
+                                                valid=cand)
+                        if ti is None:
+                            return None, False
+                    vals = mcloth.compute_row_values(
+                        sim_verts, sim_tris, ti,
+                        pos[slot], nt[slot][0], nt[slot][1])
+                    # Re-attach to the truly nearest triangle when the foot
+                    # lands far outside the given one - keeps the quantization
+                    # ranges tight and the binding local.
+                    if vals is not None and not mcloth.bary_within(vals):
+                        ti2 = mcloth.nearest_tri(sim_verts, sim_tris, pos[slot],
+                                                 valid=cand)
+                        if ti2 is not None and ti2 != ti:
+                            v2 = mcloth.compute_row_values(
+                                sim_verts, sim_tris, ti2,
+                                pos[slot], nt[slot][0], nt[slot][1])
+                            if v2 is not None:
+                                return v2, True
+                    return vals, False
+
+                rows = {}
+                pos_twin = {} # position -> a driven appended slot there
+                color_patches = [] # (slot, donor vertex index)
+                retargeted = twins = flagged = transferred = 0
+
+                # Pass 1: driven source vertex, else nearest-original transfer
+                for slot in range(append_base, min(slot_total, len(pos))):
+                    if user_mask and colors[slot][0] == 0:
+                        continue
+                    ov = append_sources.get(slot)
+                    if ov is not None and ov in src_tri:
+                        vals, retg = _computed_row(slot, src_tri[ov])
+                        if vals is not None:
+                            rows[slot] = vals
+                            retargeted += int(retg)
+                            pos_twin.setdefault(pos[slot], slot)
+                        continue
+                    o = _nearest_original(pos[slot])
+                    if o is None:
+                        continue
+                    if o in own_tri:
+                        vals, _ = _computed_row(slot, own_tri[o])
+                        if vals is not None:
+                            rows[slot] = vals
+                            transferred += 1
+                            pos_twin.setdefault(pos[slot], slot)
+                            if donor_colors is not None:
+                                color_patches.append((slot, o)) # driven needs the donor's mask/blend colors
+                    elif not attr_present and donor_colors is not None:
+                        # non-driven region: still give custom meshes proper (non-driven) mask colors
+                        color_patches.append((slot, o))
+
+                # Pass 2: vanilla rules for the remaining slots -
+                # overlapping twins of driven verts get rows + the twin's colors
+                # (blend weight); mask-flagged verts get nearest-tri rows.
+                for slot in range(append_base, min(slot_total, len(pos))):
+                    if slot in rows or (user_mask and colors[slot][0] == 0):
+                        continue
+                    twin = pos_twin.get(pos[slot])
+                    if twin is not None:
+                        vals, _ = _computed_row(slot, rows[twin]['tri'])
+                        if vals is not None:
+                            rows[slot] = vals
+                            twins += 1
+                            if donor_colors is not None:
+                                color_patches.append((slot, twin))
+                        continue
+                    # File colors are reliable when they came from the
+                    # original (attr present) or from the user's own layers
+                    # (Export Vertex Colors) - never for attr-less appends.
+                    # User colors follow the vanilla >0 rule; preserved colors
+                    # keep the conservative 128 cut (interp noise).
+                    if (colors is not None
+                            and ((user_mask and colors[slot][0] > 0)
+                                 or (attr_present and colors[slot][0] >= 128))):
+                        ti = mcloth.nearest_tri(sim_verts, sim_tris, pos[slot],
+                                                valid=_syn_cand(slot))
+                        if ti is not None:
+                            vals, _ = _computed_row(slot, ti)
+                            if vals is not None:
+                                rows[slot] = vals
+                                flagged += 1
+
+                if rows:
+                    _merged = dict(computed.get(block_name, []))
+                    _merged.update(rows)
+                    computed[block_name] = sorted(_merged.items())
+                    print(f"[AFoPMT] {block_name}: computed rows for {len(rows)}"
+                          f"/{slot_total - append_base} appended vert(s) "
+                          f"({retargeted} re-attached, {transferred} nearest-"
+                          f"transferred, {twins} twin(s), {flagged} mask-flagged)")
+                if color_patches:
+                    lodn = new_render.lods[li_]
+                    hi = sum(new_render.lods[k].data_size
+                             for k in range(li_ + 1, len(new_render.lods)))
+                    vob_abs = lodn.data_offset + (lodn.vertex_data_offset_b - hi)
+                    ns_ = new_render.normals_stride
+                    for slot, donor in color_patches:
+                        mmb_color_patches.append(
+                            (vob_abs + slot * ns_, bytes(colors[donor])))
+            if _zone_moved_total and operator:
+                operator.report({'INFO'},
+                    f"Cloth zones re-assigned {_zone_moved_total} render "
+                    f"row(s) across LODs.")
+    except Exception as e:
+        print(f"[AFoPMT] mcloth geometry pass skipped: {e}")
+        rebind = {}
+        computed = {}
+        mmb_color_patches = []
+
+    # Computed verts need their donor's cloth mask/blend colors in the
+    # exported mmb as well - a row alone blends to fully skinned at blend 0.
+    if mmb_color_patches:
+        try:
+            with open(out_mmb_path, 'r+b') as f:
+                for _off, _byts in mmb_color_patches:
+                    f.seek(_off)
+                    f.write(_byts)
+            print(f"[AFoPMT] patched cloth mask colors for "
+                  f"{len(mmb_color_patches)} appended vert(s)")
+        except OSError as e:
+            print(f"[AFoPMT] cloth color patch failed: {e}")
+
+    out_bytes, stats = mcloth.rewrite(data, remaps, rebind=rebind,
+                                      computed=computed, sim=sim_arg,
+                                      sim_free=True,
+                                      sim_reuse=sim_reuse_arg,
+                                      sim_move=sim_move_arg)
+    out_path = os.path.splitext(out_mmb_path)[0] + '.mcloth'
+    with open(out_path, 'wb') as f:
+        f.write(out_bytes)
+    if operator:
+        parts = ', '.join(f"{name.rsplit('_CLOTH_RENDER', 1)[-1] or 'LOD0'} {ob}->{nb}"
+                          for name, (ob, nb) in stats.items())
+        detail = f"driven verts: {parts}" if parts else "sim section updated"
+        operator.report({'INFO'},
+            f"Cloth mapping updated -> {os.path.basename(out_path)} ({detail})")
+
+
+class GenerateLODs(bpy.types.Operator):
+    """Generate LOD meshes by decimating the imported LOD0 mesh"""
+    bl_idname = 'object.generate_lods'
+    bl_label = 'Generate LODs'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    mesh_index: bpy.props.IntProperty(options={'HIDDEN'})
+    ratio_lod1: bpy.props.FloatProperty(
+        name="LOD1 Ratio", default=0.5, min=0.01, max=1.0,
+        description="Decimate ratio for LOD1, relative to LOD0")
+    ratio_lod2: bpy.props.FloatProperty(
+        name="LOD2 Ratio", default=0.25, min=0.01, max=1.0,
+        description="Decimate ratio for LOD2, relative to LOD0")
+    ratio_lod3: bpy.props.FloatProperty(
+        name="LOD3 Ratio", default=0.125, min=0.01, max=1.0,
+        description="Decimate ratio for LOD3, relative to LOD0")
+    replace_existing: bpy.props.BoolProperty(
+        name="Replace Existing LOD Objects", default=True,
+        description="Replace LOD 1-3 objects already in the scene")
+
+    @classmethod
+    def poll(cls, context):
+        return asset is not None
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        layout = self.layout
+        mesh = asset.meshes[self.mesh_index]
+        layout.label(text=f"Generate LODs for '{mesh.name}' from LOD0")
+        layout.label(text=f"Max weights per vertex: {_max_weights_for_mesh(mesh)} (vertex stride {mesh.vertex_stride})")
+        for li in range(1, min(len(mesh.lods), 4)):
+            layout.prop(self, f"ratio_lod{li}")
+        layout.prop(self, "replace_existing")
+
+    def execute(self, context):
+        if bpy.context.active_object and bpy.context.active_object.mode == 'EDIT':
+            for window in bpy.context.window_manager.windows:
+                for area in window.screen.areas:
+                    if area.type == 'VIEW_3D':
+                        with bpy.context.temp_override(window=window, area=area):
+                            bpy.ops.object.mode_set(mode='OBJECT')
+                        break
+
+        mesh = asset.meshes[self.mesh_index]
+        if len(mesh.lods) < 2:
+            self.report({'ERROR'}, f"'{mesh.name}' has no LOD1+ entries in the MMB.")
+            return {'CANCELLED'}
+
+        lod0 = mesh.lods[0]
+        lod0_obj = BME.find_object_by_name(lod0.blender_obj_name or f"{mesh.name}_LOD0")
+        if lod0_obj is None or len(lod0_obj.data.vertices) == 0:
+            self.report({'ERROR'}, f"Import '{mesh.name}' LOD0 first.")
+            return {'CANCELLED'}
+
+        # Place generated LODs in the same collection as LOD0
+        if lod0_obj.users_collection:
+            collection = lod0_obj.users_collection[0]
+        else:
+            collection = context.scene.collection
+
+        max_w = _max_weights_for_mesh(mesh)
+        ratios = {1: self.ratio_lod1, 2: self.ratio_lod2, 3: self.ratio_lod3}
+        created, skipped = [], []
+
+        for li in range(1, min(len(mesh.lods), 4)):
+            lod = mesh.lods[li]
+            target_name = f"{mesh.name}_LOD{li}"
+
+            existing = bpy.data.objects.get(lod.blender_obj_name) if lod.blender_obj_name else None
+            if existing is None:
+                existing = bpy.data.objects.get(target_name)
+            if existing is not None:
+                if not self.replace_existing:
+                    skipped.append(target_name)
+                    continue
+                old_data = existing.data
+                bpy.data.objects.remove(existing, do_unlink=True)
+                if old_data is not None and old_data.users == 0:
+                    bpy.data.meshes.remove(old_data)
+
+            # Duplicate LOD0: obj.copy() keeps the parent, matrix_parent_inverse,
+            # modifiers (incl. Armature) and vertex groups.
+            new_obj = lod0_obj.copy()
+            collection.objects.link(new_obj)
+
+            # Strip every other modifier so only the decimate modifier is baked.
+            # (A visible armature modifier would bake the current pose, and hiding it via show_viewport
+            # would instead make the depsgraph return the original un-modified mesh.)
+            #
+            # Strip BEFORE creating the decimate modifier - as removing collection items
+            # invalidates modifier references.
+            #
+            # Armature modifiers are re-created after the bake.
+            arm_mods = [(m.name, m.object) for m in new_obj.modifiers
+                        if m.type == 'ARMATURE']
+            for m in list(new_obj.modifiers):
+                new_obj.modifiers.remove(m)
+
+            dec = new_obj.modifiers.new(name="_gen_lod_decimate", type='DECIMATE')
+            dec.decimate_type = 'COLLAPSE'
+            dec.ratio = ratios[li]
+            dec.use_collapse_triangulate = True
+            try:
+                dg = context.evaluated_depsgraph_get()
+                eval_obj = new_obj.evaluated_get(dg)
+                # preserve_all_data_layers keeps vertex groups, UVs, colors and the
+                # mmb_vertex_order attribute through the decimate.
+                new_data = bpy.data.meshes.new_from_object(
+                    eval_obj, preserve_all_data_layers=True, depsgraph=dg)
+            finally:
+                dec = new_obj.modifiers.get("_gen_lod_decimate")
+                if dec is not None:
+                    new_obj.modifiers.remove(dec)
+                for m_name, m_target in arm_mods:
+                    am = new_obj.modifiers.new(name=m_name, type='ARMATURE')
+                    am.object = m_target
+
+            new_obj.data = new_data
+            new_obj.name = target_name
+            new_obj.data.name = target_name
+
+            # Generated LODs carry LOD0 original indices in mmb_vertex_order;
+            # consumers (e.g. the .mcloth rewriter) pick their source data by this.
+            new_obj["mmb_lod_source"] = 0
+
+            trimmed = _limit_vertex_weights(new_obj, max_w)
+            lod.blender_obj_name = new_obj.name
+            created.append((li, len(new_data.vertices), trimmed))
+
+        if not created and skipped:
+            self.report({'WARNING'},
+                f"Failed to generate - objects already exist: {', '.join(skipped)}. "
+                f"Enable 'Replace Existing LOD Objects' to overwrite them.")
+            return {'CANCELLED'}
+
+        parts = ', '.join(f"LOD{li} ({vc} verts, {tr} trimmed)" for li, vc, tr in created)
+        msg = f"Generated {len(created)} LOD(s) for '{mesh.name}' [max {max_w} weights/vert]: {parts}"
+        if skipped:
+            msg += f" | Skipped existing: {', '.join(skipped)}"
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+class RemoveMesh(bpy.types.Operator):
+    """Zero out all vertex positions for all LODs of this mesh."""
+    bl_idname = "object.remove_mesh"
+    bl_label = "Remove Mesh"
+
+    mesh_index: bpy.props.IntProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return asset is not None
+
+    def execute(self, context):
+        mesh = asset.meshes[self.mesh_index]
+        mesh.zeroed_out_in_session = True
+
+        # Remove any already-imported Blender objects in the viewport
+        for li, lod in enumerate(mesh.lods):
+            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
+            obj = bpy.data.objects.get(obj_name)
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
+
+        self.report({'INFO'}, f"'{mesh.name}' ({len(mesh.lods)} LOD(s)) will have their vertex positions zeroed out on Export.")
+        return {'FINISHED'}
+
+class RevertMesh(bpy.types.Operator):
+    """Revert vertex positions for all LODs of this mesh."""
+    bl_idname = "object.revert_mesh"
+    bl_label = "Revert Mesh"
+
+    mesh_index: bpy.props.IntProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return asset is not None
+
+    def execute(self, context):
+        mesh = asset.meshes[self.mesh_index]
+
+        if not mesh.zeroed_out_in_session:
+            self.report({'WARNING'}, "Mesh was not zeroed out in this session.")
+            return {'CANCELLED'}
+
+        # Remove any already-imported Blender objects in the viewport
+        for li, lod in enumerate(mesh.lods):
+            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
+            obj = bpy.data.objects.get(obj_name)
+            if obj is not None:
+                bpy.data.objects.remove(obj, do_unlink=True)
+
+        mesh.zeroed_out_in_session = False
+        self.report({'INFO'}, f"Reverted '{mesh.name}' ({len(mesh.lods)} LOD(s)) to original positions.")
+        return {'FINISHED'}
+
+def _scale_uvs_uv_items(self, context):
+    """Populate UV set enum from the mesh's uv_count."""
+    if asset is None:
+        return []
+    try:
+        mesh = asset.meshes[self.mesh_index]
+    except (IndexError, AttributeError):
+        return []
+    return [(str(i), f"UVMap_{i}", f"UV set {i}") for i in range(mesh.uv_count)]
+
+def _scale_u_update(self, context):
+    if self.link:
+        self["scale_v"] = self.scale_u
+
+def _scale_v_update(self, context):
+    if self.link:
+        self["scale_u"] = self.scale_v
+
+class ScaleUVs(bpy.types.Operator):
+    """Scale a UV layer on all imported LODs of this mesh"""
+    bl_idname = "object.scale_uvs"
+    bl_label = "Scale UVs"
+
+    mesh_index: bpy.props.IntProperty()
+    uv_set: bpy.props.EnumProperty(
+        name="UV Set",
+        description="Which UV map to scale",
+        items=_scale_uvs_uv_items,
+    )
+    scale_u: bpy.props.FloatProperty(name="Scale U", default=1.0, min=0.001, max=1000.0, step=100, update=_scale_u_update)
+    scale_v: bpy.props.FloatProperty(name="Scale V", default=1.0, min=0.001, max=1000.0, step=100, update=_scale_v_update)
+    link: bpy.props.BoolProperty(name="Link", default=True, description="Link Scale U and Scale V together")
+    pivot_u: bpy.props.FloatProperty(name="Pivot U", default=0.0, step=100, description="U coordinate to scale from")
+    pivot_v: bpy.props.FloatProperty(name="Pivot V", default=1.0, step=100, description="V coordinate to scale from")
+
+    @classmethod
+    def poll(cls, context):
+        return asset is not None
+
+    def invoke(self, context, event):
+        self.scale_u = 1.0
+        self.scale_v = 1.0
+        self.link = True
+        self.pivot_u = 0.0
+        self.pivot_v = 1.0
+        context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
+        return context.window_manager.invoke_props_dialog(self, width=260)
+
+    def draw(self, context):
+        mesh = asset.meshes[self.mesh_index]
+        layout = self.layout
+        layout.label(text=f"Mesh: {mesh.name}")
+        if mesh.uv_count > 1:
+            layout.prop(self, "uv_set")
+        row = layout.row(align=True)
+        row.prop(self, "scale_u")
+        row.prop(self, "link", text="", icon='LINKED' if self.link else 'UNLINKED')
+        row.prop(self, "scale_v")
+        pivot_row = layout.row(align=True)
+        pivot_row.prop(self, "pivot_u")
+        pivot_row.prop(self, "pivot_v")
+
+    def execute(self, context):
+        # Exit edit mode first - UV data changes on obj.data are not reflected while the object is being edited.
+        if context.active_object and context.active_object.mode == 'EDIT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        mesh = asset.meshes[self.mesh_index]
+        uv_index = int(self.uv_set) if self.uv_set else 0
+        layer_name = f"UVMap_{uv_index}"
+        affected = 0
+        seen_data = set() # guard against LODs that share the same mesh data block
+        for li, lod in enumerate(mesh.lods):
+            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
+            obj = bpy.data.objects.get(obj_name)
+            if obj is None or obj.type != 'MESH':
+                continue
+            if obj.data.name in seen_data:
+                continue
+            seen_data.add(obj.data.name)
+            uv_layer = obj.data.uv_layers.get(layer_name)
+            if uv_layer is None:
+                continue
+            # Scale from the chosen pivot: new = pivot + (uv - pivot) * scale
+            pu, pv = self.pivot_u, self.pivot_v
+            for loop_uv in uv_layer.data:
+                loop_uv.uv = (pu + (loop_uv.uv[0] - pu) * self.scale_u,
+                              pv + (loop_uv.uv[1] - pv) * self.scale_v)
+            obj.data.update()
+            affected += 1
+        if affected == 0:
+            self.report({'WARNING'}, f"No imported LODs found for '{mesh.name}' with UV layer '{layer_name}'")
+        else:
+            self.report({'INFO'}, f"Scaled {layer_name} by ({self.scale_u}, {self.scale_v}) from pivot ({self.pivot_u}, {self.pivot_v}) on {affected} LOD(s) of '{mesh.name}'")
+        return {'FINISHED'}
+
 
 class RenameMesh(bpy.types.Operator):
     """Rename a mesh and patch its name in the .mmb file in place"""
@@ -3142,6 +5398,10 @@ class RenameMesh(bpy.types.Operator):
                     obj.data.name = new_obj_name
                 lod.blender_obj_name = obj.name  # use obj.name in case Blender de-duped it
 
+        # the graph objects showing this mesh need the new name too: ask for them if none is linked
+        if not graph_ui.has_links(context):
+            graph_ui.prompt_select(context, f"Select the .mgraphobject that shows '{old_name}' so it "
+                                            f"gets the new name on export (or Cancel).")
         return {'FINISHED'}
 
 
@@ -3157,13 +5417,11 @@ def _compute_inv_bind_from_skeleton(bone_name):
 
     SWOMT = bpy.context.scene.SWOMT
     src_path = SWOMT.AssetPath
-    mod_candidate = os.path.splitext(src_path)[0] + "_MOD.mmb"
-    base_path = mod_candidate if os.path.isfile(mod_candidate) else src_path
-    if not os.path.isfile(base_path):
+    if not os.path.isfile(src_path):
         return None
 
     try:
-        with open(base_path, 'rb') as f:
+        with open(src_path, 'rb') as f:
             data = f.read()
 
         pos = 0
@@ -3296,6 +5554,129 @@ def _bone_search_cb(self, context, edit_text):
         for b in asset.bones
         if edit_lower in b.name.lower()
     ]
+
+
+# Vertex strides whose bone-slot index is written as a single byte on export,
+# with no fallback - can only address 256 mesh-bone-table slots.
+#
+# *** If these sets aren't updated for new or changes in strides, the "ubyte format requires 0 <= number <= 255" error
+# will be thrown. ***
+#
+# Stride 32 is included here even though one of its three layouts (Layout C) is uint8-indexed.
+# (write_vertices already self-detects and switches stride 32 to a uint16-index layout)
+_UINT8_INDEX_LIMITED_STRIDES = {12, 16, 20, 36}
+_UINT16_NON_LIMITED_STRIDES = {32, 40, 44}
+
+def _mesh_is_uint8_index_limited(mesh):
+    """True if this mesh's vertex format caps bone-slot indices at 255."""
+    stride = getattr(mesh, "vertex_stride", None)
+    if not stride or stride <= 0:
+        return False
+    if stride in _UINT8_INDEX_LIMITED_STRIDES:
+        return True
+    if stride in _UINT16_NON_LIMITED_STRIDES:
+        return False
+    # Unrecognized strides fall into 'write_vertices' 'else' uint8 branch.
+    return True
+
+def _scan_mesh_used_bone_slots(mesh):
+    """
+    Scan the `mesh` in the currently loaded asset and return the set of
+    mesh-bone-table slot indices that have non-zero weight on any vertex, across
+    all LODs.
+
+    Callers adding several bones to the same mesh should call this once and reuse the result via
+    _find_unused_mesh_bone_slot's `used` parameter, rather than re-scanning per bone.
+
+    Returns None on any read error.
+    """
+    try:
+        SWOMT = bpy.context.scene.SWOMT
+        src_path = SWOMT.AssetPath
+        used = set()
+        with open(src_path, 'rb') as f:
+            raw_mesh_file = mesh.extract_mesh_file(f)
+        for lod in mesh.lods:
+            if lod.vertex_count == 0:
+                continue
+            for iw in lod.get_bone_weights(raw_mesh_file):
+                used.update(s for s, w in iw.items() if w > 0.0)
+        return used
+    except Exception as e:
+        print(f"[AFoPMT] _scan_mesh_used_bone_slots error: {e}")
+        return None
+
+
+def _find_unused_mesh_bone_slot(mesh, used=None):
+    """
+    Return the lowest mesh-bone-table slot with zero weight on every vertex - i.e. one
+    that can be reused for a new bone without touching existing weights. Slots already pending a remap
+    in this session (mesh.pending_bone_remaps) are excluded, even if they have zero weights.
+
+    `used` is the result of _scan_mesh_used_bone_slots(mesh). It is passed when adding
+    several bones to the same mesh at the same time, so the file scan only happens once.
+
+    Returns None if no free slot exists, or the scan failed.
+    """
+    n_slots = len(mesh.mesh_bones)
+    if n_slots == 0:
+        return None
+    if used is None:
+        used = _scan_mesh_used_bone_slots(mesh)
+        if used is None:
+            return None
+    else:
+        used = set(used)
+    used.update(mesh.pending_bone_remaps.keys())
+    for slot in range(n_slots):
+        if slot not in used:
+            return slot
+    return None
+
+
+def _add_or_reuse_mesh_bone_slot(mesh, new_skel_idx, new_matrix, used_slots_cache=None):
+    """
+    Add a new bone to `mesh`'s bone table, reusing an unused slot instead of
+    appending past the uint8 limit when the mesh's vertex stride is limited.
+
+    `used_slots_cache`: pass a dict when adding several bones to the same mesh at once -
+    keyed by `id(mesh)`, so the weight scan only happens once per mesh instead of per bone.
+
+    Returns (status, info):
+      'appended' - added as a new slot at the end; info=None
+      'reused'   - remapped an unused slot; info=slot_index
+      'full'     - no free slot available (256-slot limit)
+    """
+    n_slots = len(mesh.mesh_bones)
+    if _mesh_is_uint8_index_limited(mesh) and n_slots >= 256:
+        used = None
+        if used_slots_cache is not None:
+            cache_key = id(mesh)
+            if cache_key in used_slots_cache:
+                used = used_slots_cache[cache_key]
+                if used is None:
+                    return 'full', None # If a bone failed to scan - treat as "full"
+            else:
+                used = _scan_mesh_used_bone_slots(mesh)
+                used_slots_cache[cache_key] = used # Failed (None) are also cached
+                if used is None:
+                    return 'full', None
+        free_slot = _find_unused_mesh_bone_slot(mesh, used=used)
+        if free_slot is None:
+            return 'full', None
+        mesh.pending_bone_remaps[free_slot] = (new_skel_idx, new_matrix)
+        new_mesh_bones = {}
+        for slot_i, (skel_idx, matrix) in enumerate(mesh.mesh_bones.items()):
+            if slot_i == free_slot:
+                new_mesh_bones[new_skel_idx] = new_matrix
+            else:
+                new_mesh_bones[skel_idx] = matrix
+        mesh.mesh_bones = new_mesh_bones
+        return 'reused', free_slot
+
+    mesh.pending_bone_additions.append((new_skel_idx, new_matrix))
+    mesh.mesh_bones[new_skel_idx] = new_matrix
+    return 'appended', None
 
 
 class RemapMeshBone(bpy.types.Operator):
@@ -3519,11 +5900,13 @@ class AddMeshBone(bpy.types.Operator):
                     f"Choose a donor MMB whose mesh already uses that bone.")
                 return {'CANCELLED'}
 
-        # Stage the addition
-        mesh.pending_bone_additions.append((new_skel_idx, new_matrix))
-
-        # Update mesh.mesh_bones
-        mesh.mesh_bones[new_skel_idx] = new_matrix
+        # Stage the addition - reuses an unused slot in place if this mesh's vertex is uint8 limited.
+        status, info = _add_or_reuse_mesh_bone_slot(mesh, new_skel_idx, new_matrix)
+        if status == 'full':
+            self.report({'ERROR'},
+                f"'{mesh.name}' uses a vertex stride limited to 256 bone slots (uint8) and has "
+                f"no un-weighted slot to reuse.")
+            return {'CANCELLED'}
 
         # Create the vertex group on any already-imported Blender objects
         for li, lod in enumerate(mesh.lods):
@@ -3533,186 +5916,550 @@ class AddMeshBone(bpy.types.Operator):
                 obj.vertex_groups.new(name=new_name)
 
         source = "skeleton" if self.use_auto else "donor MMB"
-        self.report({'INFO'}, f"'{new_name}' staged for addition via {source} (will patch on export)")
+        if status == 'reused':
+            self.report({'INFO'},
+                f"'{new_name}' staged via {source}, reusing unused slot {info} (will patch on export)")
+        else:
+            self.report({'INFO'}, f"'{new_name}' staged for addition via {source} (will patch on export)")
         return {'FINISHED'}
 
-class SelectMGraphObject(bpy.types.Operator):
-    """Select the MGraphObject file and patch the mesh name inside it"""
-    bl_idname = "object.select_mgraphobject"
-    bl_label = "Select .mgraphobject"
+def _read_donor_skeleton(donor_path: str):
+    """
+    Parse a donor .mmb file and return a list of (name, mat_raw, matrix, parent_idx).
+
+    mat_raw - the original 16 floats exactly as stored in the file.
+              Used directly for the bone_blob write so no re-encoding is needed.
+    matrix  - a Blender Matrix built via the same br.matrix_4x4 convention
+              (m[r][c] = mat_raw[c*4+r]) for use in world-matrix accumulation.
+    """
+    try:
+        with open(donor_path, 'rb') as f:
+            data = f.read()
+        pos = 0
+        version = data[3]
+        pos += 8
+        if version >= 15:
+            pos += 4
+        bone_count = unpack('<I', data[pos:pos+4])[0]
+        pos += 4
+        bones = []
+        for i in range(bone_count):
+            nlen = unpack('<H', data[pos:pos+2])[0]; pos += 2
+            name = data[pos:pos+nlen].decode('ascii', errors='replace'); pos += nlen
+            mat_raw = unpack('<16f', data[pos:pos+64]); pos += 64
+            parent_idx = unpack('<H', data[pos:pos+2])[0]; pos += 2
+            # Build Matrix using br.matrix_4x4 convention: m[r][c] = mat_raw[c*4+r].
+            # br.matrix_4x4 reads floats and groups them so that the i-th outer loop
+            # feeds each row-list in column order - i.e. the file is stored column-first.
+            m = Matrix([
+                [mat_raw[0], mat_raw[4], mat_raw[8],  mat_raw[12]],
+                [mat_raw[1], mat_raw[5], mat_raw[9],  mat_raw[13]],
+                [mat_raw[2], mat_raw[6], mat_raw[10], mat_raw[14]],
+                [mat_raw[3], mat_raw[7], mat_raw[11], mat_raw[15]],
+            ])
+            bones.append((name, mat_raw, m, parent_idx))
+        return bones
+    except Exception as e:
+        print(f"[AFoPMT] _read_donor_skeleton error: {e}")
+        return None
+
+def _resolve_selected_donor_bones(donor_bones, selected_names):
+    """
+    From the full donor bone list, keep only `selected_names` plus whatever parents
+    each one needs to stay connected.
+
+    Returns (orig_idx, name, mat_raw, matrix, parent_idx) elements, in order from the donor.
+    orig_idx is the bone's index in the original unfiltered list - callers must use it
+    (not the filtered list's position) when matching against parent_idx, since both
+    are original-list indices and filtering changes a bone's position but not its index.
+    """
+    name_set = set(selected_names)
+    keep = set()
+    for d_idx, (name, mat_raw, matrix, pidx) in enumerate(donor_bones):
+        if name not in name_set:
+            continue
+        # Walk up the parent chain, adding every parent along the way.
+        cur = d_idx
+        while cur is not None and cur not in keep:
+            keep.add(cur)
+            _, _, _, cur_pidx = donor_bones[cur]
+            if cur_pidx == 65535 or cur_pidx >= len(donor_bones):
+                cur = None
+            else:
+                cur = cur_pidx
+    return [(i,) + donor_bones[i] for i in sorted(keep)]
+
+# Cache at module-level (fixes search issue)
+_donor_bone_names_cache = []
+
+# Avoids re-parsing the donor file in execute() right after invoke() already did.
+_donor_bones_cache = (None, None)
+
+def _get_cached_donor_bones(donor_path):
+    """Return donor_bones for `donor_path`, parsing new, if not already cached."""
+    global _donor_bones_cache
+    cached_path, cached_bones = _donor_bones_cache
+    if cached_path == donor_path and cached_bones is not None:
+        return cached_bones
+    donor_bones = _read_donor_skeleton(donor_path)
+    _donor_bones_cache = (donor_path, donor_bones)
+    return donor_bones
+
+def _donor_bone_search_cb(self, context, edit_text):
+    """
+    Search for the comma-separated bone_names field.
+
+    Filters on the text after the last comma, returning a selected bone name
+    and leaving the field empty for the next one.
+    """
+    if not _donor_bone_names_cache:
+        return []
+    prefix = ""
+    tail = edit_text
+    if "," in edit_text:
+        prefix, tail = edit_text.rsplit(",", 1)
+        prefix = prefix.strip(" ,") + ", "
+    tail_lower = tail.strip().lower()
+    already = {n.strip().lower() for n in edit_text.split(",") if n.strip()}
+    results = []
+    for name in _donor_bone_names_cache:
+        if tail_lower in name.lower() and name.lower() not in already:
+            results.append(f"{prefix}{name}, ")
+    return results
+
+def _do_merge_skeletons(context, operator, src_filepath, donor_bones, mode_label):
+    """
+    Called by MergeSkeletonsPickBones.
+
+    donor_bones is a list of (orig_idx, name, mat_raw, matrix, parent_idx) elements.
+    orig_idx must be used for all donor-indexing here (not the list's own position as it may be filtered).
+    """
+    SWOMT = context.scene.SWOMT
+    src_path = SWOMT.AssetPath
+
+    # Index map for the host skeleton
+    host_names = {b.name: i for i, b in enumerate(asset.bones)}
+
+    # Collect only bones that are new (not already in the host)
+    new_bones = [(orig_idx, name, mat_raw, matrix, pidx)
+                 for orig_idx, name, mat_raw, matrix, pidx in donor_bones
+                 if name not in host_names]
+
+    if not new_bones:
+        operator.report({'INFO'}, f"No new bones to merge ({mode_label}) - already in the loaded skeleton.")
+        return {'FINISHED'}
+
+    # Data to insert into the file:
+    # - Each bone: uint16 name_len | name bytes | 16 floats (64 bytes) | uint16 parent_idx
+    # - Parent indices must be remapped to the combined skeleton's indices.
+    # - donor_index -> combined_index, keyed by each bone's ORIGINAL donor index so it
+    #   lines up with parent_idx regardless of any filtering.
+
+    # Map: donor bone index -> combined index (host bones first, then appended from donor)
+    donor_to_combined = {}
+    for orig_idx, name, mat_raw, matrix, pidx in donor_bones:
+        if name in host_names:
+            donor_to_combined[orig_idx] = host_names[name]
+
+    new_start = len(asset.bones)
+    for ni, (orig_idx, name, mat_raw, matrix, pidx) in enumerate(new_bones):
+        donor_to_combined[orig_idx] = new_start + ni
+
+    # Build bone data
+    bone_blob = bytearray()
+    for orig_idx, name, mat_raw, matrix, pidx in new_bones:
+        # Name
+        name_bytes = name.encode('ascii', errors='replace')
+        bone_blob += pack('<H', len(name_bytes))
+        bone_blob += name_bytes
+        # Matrix - write the original raw bytes verbatim.
+        # mat_raw is the 16 floats exactly as they appear in the donor file,
+        # which is already in the correct column-first file format that br.matrix_4x4 reads.
+        bone_blob += pack('<16f', *mat_raw)
+        # Parent index - remap donor index to combined skeleton index
+        if pidx == 65535:
+            combined_pidx = 65535
+        else:
+            combined_pidx = donor_to_combined.get(pidx, 65535)
+        bone_blob += pack('<H', combined_pidx)
+
+    # Patch the .mmb file:
+    # - Increment bone_count (uint32 at a known offset)
+    # - Insert bone_blob immediately after the last existing bone
+
+    mod_file = _export_path(src_path, overwrite=SWOMT.overwrite_existing)
+    _backup(mod_file)
+
+    with open(src_path, 'rb') as f:
+        file_data = bytearray(f.read())
+
+    version = file_data[3]
+    skel_count_offset = 8
+    if version >= 15:
+        skel_count_offset += 4
+
+    old_bone_count = unpack('<I', file_data[skel_count_offset:skel_count_offset+4])[0]
+    new_bone_count = old_bone_count + len(new_bones)
+    file_data[skel_count_offset:skel_count_offset+4] = pack('<I', new_bone_count)
+
+    # Walk past existing bones to find the insertion point (start of mesh section)
+    pos = skel_count_offset + 4
+    for _ in range(old_bone_count):
+        nlen = unpack('<H', file_data[pos:pos+2])[0]; pos += 2
+        pos += nlen + 64 + 2 # name + matrix + parent_idx
+
+    # pos is now at uint32 mesh_count - insert bone_blob here
+    insert_at = pos
+    file_data[insert_at:insert_at] = bone_blob
+
+    inserted = len(bone_blob)
+
+    # Update asset.size header field (bytes 4..8) - it covers the header section.
+    # Skeleton is always in the header, so bump it.
+    old_asset_size = unpack('<I', file_data[4:8])[0]
+    file_data[4:8] = pack('<I', old_asset_size + inserted)
+
+    # All data_offset fields in all mesh LODs must be incremented by `inserted`
+    # because the skeleton has grown (it lives before the mesh data in the header).
+    # We need to patch these fields in the file_data we are building.
+    # We do NOT have the in-memory asset offsets updated yet, so we must re-walk
+    # the mesh section in the modified file_data to find and patch them.
+    #
+    # Patch: scan mesh table starting after the new bone data.
+    mesh_pos = insert_at + inserted # points to uint32 mesh_count
+    mesh_count_val = unpack('<I', file_data[mesh_pos:mesh_pos+4])[0]
+    mp = mesh_pos + 4
+
+    for mi_scan in range(mesh_count_val):
+        nlen = unpack('<H', file_data[mp:mp+2])[0]; mp += 2
+        mp += nlen # mesh name
+        mp += 48 + 1 # matrix + flag
+        # version-specific x_count skip
+        if version == 11:
+            mp += 1 # skip x_count (uint8 in v11 too but parsed differently)
+            x_count = unpack('<H', file_data[mp:mp+2])[0]; mp += 2
+            mp += 4 * x_count
+        else:
+            x_count = file_data[mp]; mp += 1
+            mp += 1 + 4 * x_count
+        u_count = unpack('<H', file_data[mp:mp+2])[0]; mp += 2
+        for _ in range(u_count):
+            mp += 64 # matrix
+            mp += 2 # skeleton index
+        # Pre-LOD bytes
+        if u_count > 0 and version not in (11, 12):
+            mp += 1 if version in (13, 14) else 2 # root_bone_index
+            lod_info_type = file_data[mp]; mp += 1
+        else:
+            if version in (11, 12, 13):
+                lod_info_type = 0
+            else:
+                lod_info_type = file_data[mp]; mp += 1
+        lod_count_scan = file_data[mp]; mp += 1
+        mp += 4 # unknown 4 bytes
+        lod_field_size = 40 if version == 11 else 36
+        for li_scan in range(lod_count_scan):
+            lod_start = mp
+            # data_offset field is at byte offset 24 within the 36-byte LOD header
+            # (or 28 in v11 due to the extra uint32)
+            lod_fo = 4 if version == 11 else 0 # lod_field_offset
+            do_field = lod_start + 4 + lod_fo + 20 # start+vc(4)+lod_fo+ic(4)+sa(4)+voa(4)+vob(4)
+            old_do = unpack('<I', file_data[do_field:do_field+4])[0]
+            file_data[do_field:do_field+4] = pack('<I', old_do + inserted)
+            # Shift the second-section absolute offset (field [5], data_offset field + 32;
+            # see Mesh.parse) too.
+            if lod_info_type == 2:
+                sp = do_field + 32
+                sec2_val = unpack('<I', file_data[sp:sp+4])[0]
+                if sec2_val > 0:
+                    file_data[sp:sp+4] = pack('<I', sec2_val + inserted)
+            # Also update the in-memory lod.data_offset_file_pos value - we patch the file
+            # positions here, and will sync asset afterwards.
+            mp += lod_field_size
+            if lod_info_type == 2:
+                mp += 28
+        # Tail section - skip to next mesh
+        uv_count_scan = file_data[mp]; mp += 1
+        mp += 4 * uv_count_scan
+        if version == 11:
+            pass # no color_count in v11
+        elif version in (16, 17):
+            cc = file_data[mp]; mp += 1
+            mp += 4 * cc + 4
+            count_c = file_data[mp]; mp += 1
+            mp += 4 * count_c
+        else:
+            mp += 4 # unk
+            cc = file_data[mp]; mp += 1
+            mp += 4 * cc
+        mp += 4 # vs + ns (uint16 each)
+        mp += 20 if version == 17 else 16 # post-stride skip
+
+    # Write the patched file
+    with open(mod_file, 'wb') as f:
+        f.write(file_data)
+
+    # Update in-memory asset.bones so the rest of the session works correctly
+    for orig_idx, name, mat_raw, matrix, pidx in new_bones:
+        if pidx == 65535:
+            combined_pidx = 65535
+        else:
+            combined_pidx = donor_to_combined.get(pidx, 65535)
+        new_b = SkeletalMeshAsset.Bone.__new__(SkeletalMeshAsset.Bone)
+        new_b.name = name
+        new_b.matrix = matrix
+        new_b.parent_index = combined_pidx
+        asset.bones.append(new_b)
+    asset.bone_count = len(asset.bones)
+
+    # Sync lod.data_offset values in memory (they were bumped in the file)
+    for m_mem in asset.meshes:
+        for lod_mem in m_mem.lods:
+            lod_mem.data_offset += inserted
+            lod_mem.data_offset_file_pos += inserted
+            lod_mem.start_offset += inserted
+
+    # Rebuild the Blender armature from the merged skeleton
+    arm_obj = bpy.data.objects.get(asset.name)
+    if arm_obj is not None and arm_obj.type == 'ARMATURE':
+        # Collect names of every mesh object currently parented to the armature so we can re-parent them afterwards.
+        child_meshes = [obj for obj in arm_obj.children if obj.type == 'MESH']
+
+        # Remove the old armature object and data entirely.
+        old_arm_data = arm_obj.data
+        bpy.data.objects.remove(arm_obj, do_unlink=True)
+        bpy.data.armatures.remove(old_arm_data)
+
+        # Re-import the skeleton. import_skeleton reads asset.bones (already updated
+        # to include the new bones) and builds a new correctly-transformed
+        # armature via the exact same path as a normal LOD import.
+        new_arm_obj = BMI.import_skeleton(asset)
+
+        # import_skeleton only applies the X-flip. rotate_model applies the 90deg X
+        # rotation that brings the armature into the correct viewport orientation.
+        # It is normally called from ImportLOD, so we call it explicitly here.
+        dummy = child_meshes[0] if child_meshes else new_arm_obj
+        BMI.rotate_model(dummy, new_arm_obj)
+
+        # Restore armature modifiers and parenting on all child meshes.
+        # Reset matrix_parent_inverse to 'identity' so the mesh sits correctly
+        # relative to the rebuilt armature (same as the original import).
+        for mesh_obj in child_meshes:
+            mesh_obj.parent = new_arm_obj
+            mesh_obj.matrix_parent_inverse = Matrix.Identity(4)
+            arm_mod = mesh_obj.modifiers.get('Armature')
+            if arm_mod is not None:
+                arm_mod.object = new_arm_obj
+
+    _follow_collection(mod_file)
+
+    SWOMT.AssetPath = mod_file
+    operator.report({'INFO'},
+        f"Merged {len(new_bones)} new bone(s) ({mode_label}) from '{os.path.basename(src_filepath)}' "
+        f"into '{os.path.basename(mod_file)}'. "
+        f"Skeleton now has {len(asset.bones)} bones.")
+    return {'FINISHED'}
+
+def _all_donor_bones_field_text():
+    """The bone_names field text representing 'every donor bone selected'."""
+    if not _donor_bone_names_cache:
+        return ""
+    return ", ".join(_donor_bone_names_cache) + ", "
+
+def _select_all_update_cb(self, context):
+    """Fills or clears bone_names when the 'Select All' checkbox changes."""
+    self.bone_names = _all_donor_bones_field_text() if self.select_all else ""
+
+class MergeSkeletonsPickBones(bpy.types.Operator):
+    """Choose which donor bones to merge (shown after selecting the donor .mmb)"""
+    bl_idname = "object.merge_skeletons_pick_bones"
+    bl_label = "Choose Bones to Merge"
+    bl_options = {'REGISTER'}
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
-    filter_glob: bpy.props.StringProperty(default="*.mgraphobject", options={'HIDDEN'})
 
-    def invoke(self, context, event):
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-    def execute(self, context):
-        old_name = context.scene.get('_mmb_rename_old', '')
-        new_name = context.scene.get('_mmb_rename_new', '')
-
-        if not old_name or not new_name:
-            self.report({'ERROR'}, "Rename info missing. Please rename the mesh again.")
-            return {'CANCELLED'}
-
-        try:
-            with open(self.filepath, 'rb') as f:
-                data = f.read()
-        except Exception as e:
-            self.report({'ERROR'}, f"Could not read file: {e}")
-            return {'CANCELLED'}
-
-        # The mgraphobject uses null-terminated strings stored as \x00value\x00.
-        # We search for \x00MeshName_value\x00 so we only match the exact MeshName
-        # field — not partial matches like g_res_torso_base_01_f which ends with
-        # the same bytes as res_torso_base_01_f.
-        #
-        # For null-terminated strings, padding nulls go AFTER the new name
-        # (new_name\x00 + padding), so the game reads the correct string and
-        # stops at the first null terminator.
-        old_pattern = b'\x00' + old_name.encode('utf-8') + b'\x00'
-        padding = len(old_name) - len(new_name)
-        new_pattern = b'\x00' + new_name.encode('utf-8') + b'\x00' + b'\x00' * padding
-
-        count = data.count(old_pattern)
-        if count == 0:
-            self.report({'WARNING'}, f"MeshName '{old_name}' not found in selected file. Nothing patched.")
-            return {'FINISHED'}
-
-        patched = data.replace(old_pattern, new_pattern)
-
-        backup_path = self.filepath + '.bak'
-        try:
-            import shutil
-            shutil.copy2(self.filepath, backup_path)
-        except Exception as e:
-            self.report({'ERROR'}, f"Could not create backup: {e}")
-            return {'CANCELLED'}
-
-        try:
-            with open(self.filepath, 'wb') as f:
-                f.write(patched)
-        except Exception as e:
-            self.report({'ERROR'}, f"Could not write file: {e}")
-            return {'CANCELLED'}
-
-        self.report({'INFO'}, f"Patched {count} MeshName occurrence(s): '{old_name}' -> '{new_name}' in {os.path.basename(self.filepath)} (backup: {os.path.basename(backup_path)})")
-        return {'FINISHED'}
-
-class RenameMMBFile(bpy.types.Operator):
-    """Rename the loaded .mmb file on disk and update path references in a mgraphobject"""
-    bl_idname = "object.rename_mmb_file"
-    bl_label = "Rename MMB File"
+    select_all: bpy.props.BoolProperty(
+        name="Select All",
+        description="Merge every bone in the donor skeleton. Un-check to select specific bone names.",
+        default=True,
+        update=_select_all_update_cb,
+    )
+    bone_names: bpy.props.StringProperty(
+        name="Bones",
+        description="Comma-separated list of donor bone names to merge.",
+        search=_donor_bone_search_cb,
+    )
 
     @classmethod
     def poll(cls, context):
         return asset is not None
 
-    @staticmethod
-    def _base_stem(path):
-        """Return the stem with any _MOD or _MOD<n> suffix stripped."""
-        stem = Path(path).stem
-        return re.sub(r'_MOD\d*$', '', stem)
-
     def invoke(self, context, event):
-        old_stem = self._base_stem(context.scene.SWOMT.AssetPath)
-        bpy.types.Scene.mmb_file_rename_input = bpy.props.StringProperty(
-            name="New Filename",
-            maxlen=len(old_stem),
-        )
-        context.scene.mmb_file_rename_input = old_stem
-        context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
-        return context.window_manager.invoke_props_dialog(self, width=380)
+        global _donor_bone_names_cache
+        donor_bones = _get_cached_donor_bones(self.filepath)
+        if donor_bones is None:
+            self.report({'ERROR'}, "Failed to read donor .mmb skeleton.")
+            return {'CANCELLED'}
+        _donor_bone_names_cache = [name for name, mat_raw, matrix, pidx in donor_bones]
+        # Default to 'Select All'.
+        self.select_all = True
+        self.bone_names = _all_donor_bones_field_text()
+        return context.window_manager.invoke_props_dialog(self, width=420)
 
     def draw(self, context):
-        old_stem = self._base_stem(context.scene.SWOMT.AssetPath)
         layout = self.layout
-        layout.label(text=f"Original: {old_stem}")
-        layout.label(text=f"Must be exactly {len(old_stem)} characters")
-        layout.prop(context.scene, "mmb_file_rename_input", text="New Filename")
+        layout.label(text=f"Donor: {os.path.basename(self.filepath)}", icon="FILE")
+        layout.label(text=f"{len(_donor_bone_names_cache)} bone(s) available in donor skeleton.")
+        layout.separator()
+        layout.prop(self, "select_all")
+        col = layout.column()
+        col.enabled = not self.select_all
+        col.prop(self, "bone_names", text="")
+        layout.label(text="Parents required to keep the skeleton connected are added automatically.")
 
     def execute(self, context):
-        SWOMT = context.scene.SWOMT
-        old_path = Path(SWOMT.AssetPath)
-        old_stem = self._base_stem(SWOMT.AssetPath)
-        new_stem = context.scene.mmb_file_rename_input.strip()
-
-        if not new_stem:
-            self.report({'ERROR'}, "Filename cannot be empty.")
-            return {'CANCELLED'}
-        if len(new_stem) != len(old_stem):
-            self.report({'ERROR'}, f"New name must be exactly {len(old_stem)} characters.")
+        donor_bones = _get_cached_donor_bones(self.filepath)
+        if donor_bones is None:
+            self.report({'ERROR'}, "Failed to read donor .mmb skeleton.")
             return {'CANCELLED'}
 
-        # Stage the file rename — original .mmb is never touched.
-        # The _MOD copy is renamed on next export.
-        asset.pending_file_rename_old = old_stem
-        asset.pending_file_rename_new = new_stem
+        requested = [n.strip() for n in self.bone_names.split(",") if n.strip()]
+        if not requested:
+            self.report({'ERROR'}, "Enter at least one bone name to merge, or check 'Select All'.")
+            return {'CANCELLED'}
 
-        # Stash for the mgraphobject file-reference patch (applied immediately)
-        context.scene['_mmb_file_old_stem'] = old_stem
-        context.scene['_mmb_file_new_stem'] = new_stem
+        donor_names = {name for name, mat_raw, matrix, pidx in donor_bones}
+        unknown = [n for n in requested if n not in donor_names]
+        if unknown:
+            self.report({'ERROR'}, f"Bone(s) not found in donor skeleton: {', '.join(unknown)}")
+            return {'CANCELLED'}
 
-        bpy.ops.object.select_mgraphobject_file_patch('INVOKE_DEFAULT')
-        return {'FINISHED'}
+        filtered_bones = _resolve_selected_donor_bones(donor_bones, requested)
+        mode_label = "all bones" if self.select_all else "selected bones"
+        return _do_merge_skeletons(context, self, self.filepath, filtered_bones, mode_label)
 
-class SelectMGraphObjectFilePatch(bpy.types.Operator):
-    """Select the MGraphObject file and update all path references to the renamed .mmb"""
-    bl_idname = "object.select_mgraphobject_file_patch"
-    bl_label = "Select .mgraphobject"
+class MergeSkeletons(bpy.types.Operator):
+    """Merge bones from a donor .mmb skeleton into the currently-loaded asset skeleton."""
+
+    # New donor bones are appended to the skeleton (via a _MOD copy) and to asset.bones
+    # in memory. The armature is rebuilt so Add/Remap Bone can reference them immediately.
+
+    bl_idname = "object.merge_skeletons"
+    bl_label = "Merge Skeleton"
+    bl_options = {'REGISTER'}
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
-    filter_glob: bpy.props.StringProperty(default="*.mgraphobject", options={'HIDDEN'})
+    filter_glob: bpy.props.StringProperty(default="*.mmb", options={'HIDDEN'})
+
+    @classmethod
+    def poll(cls, context):
+        return asset is not None
 
     def invoke(self, context, event):
         context.window_manager.fileselect_add(self)
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
-        old_stem = context.scene.get('_mmb_file_old_stem', '')
-        new_stem = context.scene.get('_mmb_file_new_stem', '')
-
-        if not old_stem or not new_stem:
-            self.report({'ERROR'}, "File rename info missing. Please rename the file again.")
+        if not self.filepath or not os.path.isfile(self.filepath):
+            self.report({'ERROR'}, "Please select a valid .mmb file.")
             return {'CANCELLED'}
 
-        try:
-            with open(self.filepath, 'rb') as f:
-                data = bytearray(f.read())
-        except Exception as e:
-            self.report({'ERROR'}, f"Could not read file: {e}")
-            return {'CANCELLED'}
-
-        # Only replace the .mmb file reference — leave .mreflex, .juice,
-        # assetName, and any other occurrences of the stem untouched.
-        old_b = (old_stem + '.mmb').encode('utf-8')
-        new_b = (new_stem + '.mmb').encode('utf-8')
-
-        count = data.count(old_b)
-        if count == 0:
-            self.report({'WARNING'}, f"'{old_stem}.mmb' not found in selected file. Nothing patched.")
-            return {'FINISHED'}
-
-        patched = data.replace(old_b, new_b)
-
-        backup_path = self.filepath + '.bak'
-        try:
-            import shutil
-            shutil.copy2(self.filepath, backup_path)
-        except Exception as e:
-            self.report({'ERROR'}, f"Could not create backup: {e}")
-            return {'CANCELLED'}
-
-        try:
-            with open(self.filepath, 'wb') as f:
-                f.write(patched)
-        except Exception as e:
-            self.report({'ERROR'}, f"Could not write file: {e}")
-            return {'CANCELLED'}
-
-        self.report({'INFO'}, f"Updated {count} .mmb reference(s): '{old_stem}.mmb' -> '{new_stem}.mmb' in {os.path.basename(self.filepath)} (backup: {os.path.basename(backup_path)})")
+        # Hand off to the bone-picker dialog; it reads the donor file itself and
+        # performs the merge once the user confirms which bones to include.
+        bpy.ops.object.merge_skeletons_pick_bones('INVOKE_DEFAULT', filepath=self.filepath)
         return {'FINISHED'}
+
+class AddBonesFromVertexGroups(bpy.types.Operator):
+    """Add a bone slot for every vertex group to this mesh's bone table"""
+
+    # Scan the imported mesh objects for this asset entry and add a bone slot for every
+    # vertex group whose name matches a skeleton bone but is not yet in the bone table.
+    # Inverse bind matrices are derived automatically from the loaded skeleton.
+
+    bl_idname = "object.add_bones_from_vertex_groups"
+    bl_label = "Add Bone Slots from Vertex Groups"
+    bl_options = {'REGISTER'}
+
+    mesh_index: bpy.props.IntProperty()
+
+    @classmethod
+    def poll(cls, context):
+        return asset is not None
+
+    def execute(self, context):
+        mesh = asset.meshes[self.mesh_index]
+
+        # Build a set of skeleton bone names for lookup
+        skel_name_to_idx = {b.name: i for i, b in enumerate(asset.bones)}
+
+        # Build the set of skeleton indices already in this mesh's bone table
+        # (including any pending additions not yet written to file)
+        existing_skel_indices = set(mesh.mesh_bones.keys())
+        existing_skel_indices.update(idx for idx, _ in mesh.pending_bone_additions)
+
+        # Collect vertex group names from all imported LOD objects for this mesh
+        vg_names = set()
+        for li, lod in enumerate(mesh.lods):
+            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
+            obj = bpy.data.objects.get(obj_name)
+            if obj is not None and obj.type == 'MESH':
+                for vg in obj.vertex_groups:
+                    vg_names.add(vg.name)
+
+        if not vg_names:
+            self.report({'WARNING'}, "No vertex groups found on any imported LOD for this mesh.")
+            return {'CANCELLED'}
+
+        added = []
+        reused_slots = []
+        skipped_no_bone = []
+        skipped_already = []
+        skipped_full = []
+        # All bones here target the same mesh, so the used-slots scan only runs once.
+        used_slots_cache = {}
+
+        for vg_name in sorted(vg_names):
+            skel_idx = skel_name_to_idx.get(vg_name)
+            if skel_idx is None:
+                skipped_no_bone.append(vg_name)
+                continue
+            if skel_idx in existing_skel_indices:
+                skipped_already.append(vg_name)
+                continue
+
+            inv_bind = _compute_inv_bind_from_skeleton(vg_name)
+            if inv_bind is None:
+                self.report({'WARNING'}, f"Could not compute inv_bind for '{vg_name}' - skipping.")
+                continue
+
+            status, info = _add_or_reuse_mesh_bone_slot(mesh, skel_idx, inv_bind, used_slots_cache=used_slots_cache)
+            if status == 'full':
+                skipped_full.append(vg_name)
+                continue
+            existing_skel_indices.add(skel_idx)
+            added.append(vg_name)
+            if status == 'reused':
+                reused_slots.append((vg_name, info))
+
+        if added:
+            msg = f"Added {len(added)} bone slot(s): {', '.join(added)}"
+            if reused_slots:
+                msg += f". {len(reused_slots)} reused an existing unused slot"
+            self.report({'INFO'}, msg)
+        elif skipped_already and not skipped_no_bone and not skipped_full:
+            self.report({'INFO'}, "All vertex groups are already in the bone table.")
+        else:
+            missing = [n for n in sorted(vg_names) if n not in skel_name_to_idx]
+            self.report({'WARNING'},
+                f"No new slots added. "
+                f"{len(skipped_already)} already present, "
+                f"{len(skipped_full)} blocked (mesh's bone slots are full and have no "
+                f"unused slot to reuse), "
+                f"{len(skipped_no_bone)} not in skeleton: {', '.join(skipped_no_bone[:5])}"
+                + (" ..." if len(skipped_no_bone) > 5 else ""))
+
+        return {'FINISHED'}
+
 
 def _import_all_lods(context, lod_n):
     """Shared import logic for ImportAllLODNs operators."""
@@ -3784,16 +6531,72 @@ class ImportAllLOD3s(bpy.types.Operator):
     def execute(self, context):
         return _import_all_lods(context, 3)
 
-class ExportAllLODs(bpy.types.Operator):
-    """Exports every LOD that has a Blender object in the scene"""
-    bl_idname = 'object.export_all_lods'
-    bl_label = "Export All LODs"
+class ExportAllLODs:
+    """The export itself: what File > Export > AFoP Model runs (ExportAFoPModel, the one way to export).
+    Not an operator of its own."""
 
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
+    def _export_scene(self, context):
+        # one mesh per material (see scene_sync): split first, put back when everything is written;
+        # then the scene is replaced by what the model now holds
+        from . import scene_sync
+        # the skeleton is the scene armature's (bones added, deleted, moved): first, so that the
+        # meshes are written against it
+        try:
+            _p = context.scene.SWOMT.AssetPath
+            if _p and os.path.isfile(_p):
+                _backup(_p)
+                _sk_lines = scene_sync.sync_skeleton(asset, _p)
+                if _sk_lines:
+                    print("[AFoPMT] " + " | ".join(_sk_lines))
+                    self.report({'INFO'}, " | ".join(_sk_lines)[:400])
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"The skeleton couldn't be brought in line with the armature: {e}")
+        handle = scene_sync.split_materials(asset)
+        written = []
+        result = {'CANCELLED'}
+        try:
+            scene_sync.export_skip.clear()
+            if not context.scene.SWOMT.export_unchanged:
+                try:
+                    scene_sync.export_skip.update(scene_sync.unchanged_objects(asset, context.scene.SWOMT.AssetPath))
+                except Exception as e:
+                    print(f"[AFoPMT] {e}")
+                if scene_sync.export_skip:
+                    print(f"[AFoPMT] {len(scene_sync.export_skip)} object(s) unchanged since they were read from the model: left as they are in the file")
+            # the empty object of a removed mesh is not geometry to write: the mesh stays as it is
+            # (given vertices, the object is an ordinary changed object again)
+            for _m in asset.meshes:
+                if (_m.zeroed_out_in_mmb or _m.zeroed_out_in_session) and _m.lods:
+                    _o = bpy.data.objects.get(_m.lods[0].blender_obj_name or f"{_m.name}_LOD0")
+                    if _o is not None and _o.type == 'MESH' and len(_o.data.vertices) == 0:
+                        scene_sync.export_skip.add(_o.name)
+            try:
+                result = self._execute(context)
+            finally:
+                _cloth_baseline(None)
+                for _t, _l in _lod_temps:
+                    try:
+                        _l.blender_obj_name = ""
+                    except Exception:
+                        pass
+                    scene_sync.remove_temp(_t)
+                del _lod_temps[:]
+            if result == {'FINISHED'}:
+                written = scene_sync.collect_written(asset)
+        finally:
+            scene_sync.export_skip.clear()
+            scene_sync.unsplit(handle)
+        # (the scene is what the model is made from: an export never changes it - only notes on the
+        # objects that they are now what the file holds)
+        if result == {'FINISHED'} and written:
+            try:
+                scene_sync.mark_exported(asset, context.scene.SWOMT.AssetPath, written)
+            except Exception as e:
+                print(f"[AFoPMT] {e}")
+        return result
 
-    def execute(self, context):
+    def _execute(self, context):
         if bpy.context.active_object and bpy.context.active_object.mode == 'EDIT':
             for window in bpy.context.window_manager.windows:
                 for area in window.screen.areas:
@@ -3804,290 +6607,556 @@ class ExportAllLODs(bpy.types.Operator):
 
         SWOMT = context.scene.SWOMT
         src_path = SWOMT.AssetPath
-        mod_file = _mod_file_output(src_path, overwrite=SWOMT.overwrite_existing)
+        mod_file = _export_path(src_path, overwrite=SWOMT.overwrite_existing)
+        _backup(mod_file)
+        graph_snapshot = graph_ui.before_export(context, src_path)
+        # The cloth file's rows are worked out against the model as it was before this export. The
+        # export replaces that file, so a copy is kept for the duration (cloth models only).
+        _cloth_baseline(src_path if any(m.name.endswith('_CLOTH_RENDER') for m in asset.meshes) else None)
+
+        # The model follows the scene: meshes whose objects were deleted are removed (zeroed out, as
+        # Remove Mesh does); mesh objects added to the scene become new meshes (after the LOD export).
+        from . import scene_sync
+        scene_lines = []
+        # an object renamed in the scene renames its mesh (rather than: old mesh removed, new one added)
+        renames = []
+        try:
+            renames = scene_sync.take_scene_renames(asset)
+            scene_lines += [f"mesh '{was}' renamed '{now}' (its object was renamed)" for _i, was, now in renames]
+        except Exception as e:
+            import traceback; traceback.print_exc()
+        for _mi in scene_sync.deleted_meshes(asset):
+            asset.meshes[_mi].zeroed_out_in_session = True
+            scene_lines.append(f"mesh '{asset.meshes[_mi].name}' is no longer in the scene")
+        # an object emptied of its geometry: its mesh stays in the model, drawing nothing
+        for _m in asset.meshes:
+            if _m.zeroed_out_in_session or _m.zeroed_out_in_mmb or not _m.lods:
+                continue
+            _o = bpy.data.objects.get(_m.lods[0].blender_obj_name or f"{_m.name}_LOD0")
+            if _o is not None and _o.type == 'MESH' and len(_o.data.vertices) == 0 and _m.lods[0].vertex_count:
+                _m.zeroed_out_in_session = True
+                scene_sync.export_skip.add(_o.name)
+                scene_lines.append(f"mesh '{_m.name}' emptied (its object has no geometry): kept, drawing nothing")
+        new_groups = scene_sync.new_objects(asset)
+        # weights on bones a mesh has no slot for: the slots are added
+        try:
+            scene_lines += scene_sync.auto_bone_slots(asset)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"Bone slots not checked: {e}")
 
         # Bake parent inverse and triangulate every LOD object that exists in the scene.
         # Baking must happen before triangulation so vertex positions are correct.
+        original_data = {}  # obj_name -> (obj, original_data)
+        # A mesh whose LOD0 was replaced (another vertex count) but whose other LODs aren't in the
+        # scene: those LODs get the LOD0 geometry - otherwise the game keeps showing the old model
+        # at those distances.
+        replaced = set()
+        for m in asset.meshes:
+            if m.lods:
+                o0 = BME.find_object_by_name(m.lods[0].blender_obj_name or f"{m.name}_LOD0")
+                if o0 is not None and o0.type == 'MESH' and len(o0.data.vertices) != m.lods[0].vertex_count:
+                    replaced.add(m.index)
+                # a mesh that drew nothing and has geometry again: its other LODs are made from it
+                elif o0 is not None and o0.type == 'MESH' and len(o0.data.vertices) and m.zeroed_out_in_mmb:
+                    replaced.add(m.index)
         for m in asset.meshes:
             for li, lod in enumerate(m.lods):
                 lod_obj_name = lod.blender_obj_name or f"{m.name}_LOD{li}"
                 tri_obj = BME.find_object_by_name(lod_obj_name)
                 if tri_obj:
-                    BME._bake_parent_inverse(tri_obj)
-                    BME._triangulate_object(tri_obj, compute_normals=context.scene.SWOMT.compute_normals_on_export)
-
-        # Validate weights before writing
-        unweighted_errors = []
-        for m in asset.meshes:
-            for li, lod in enumerate(m.lods):
-                obj_name = lod.blender_obj_name or f"{m.name}_LOD{li}"
-                if BME.find_object_by_name(obj_name) is None:
-                    continue
-                count = BME.find_unweighted_vertices(m, li)
-                if count:
-                    unweighted_errors.append(f"'{m.name}' LOD{li}: {count} vertice(s)")
-        if unweighted_errors:
-            self.report({'ERROR'},
-                        f"Export failed: unweighted vertice(s) in "
-                        f"{', '.join(unweighted_errors)}. "
-                        f"Assign bone weights to all vertices before exporting.")
-            return {'CANCELLED'}
-
-        # Export each LOD level in order (0 -> 3). _write_mod_file accumulates on
-        # top of _MOD.mmb when it already exists, so each pass layers on top of
-        # the previous one correctly.
-        exported_any = False
-        skipped_lods = []  # Skipped due to vert count change
-        for lod_n in range(4):
-            edited = {}
-            for m in asset.meshes:
-                if len(m.lods) <= lod_n:
-                    continue
-                lod = m.lods[lod_n]
-                obj_name = lod.blender_obj_name or f"{m.name}_LOD{lod_n}"
-                obj = BME.find_object_by_name(obj_name)
-                if obj is None:
-                    continue
-                # Block LOD1-3 with changed vert count - streaming breaks in-game.
-                if lod_n > 0 and len(obj.data.vertices) != lod.vertex_count:
-                    skipped_lods.append((m.name, lod_n, lod.vertex_count, len(obj.data.vertices)))
-                    continue
-                edited[m.index] = lod_n
-            if not edited:
-                continue
+                    original_data[lod_obj_name] = (tri_obj, tri_obj.data)
+                    BME._triangulate_object(tri_obj,
+                                            compute_normals=context.scene.SWOMT.compute_normals_on_export)
+                    scene_sync.to_export_space(tri_obj, asset)
+        # UVs past what the mesh's UV scale holds: the mesh goes on the wide scale, all its LODs with it
+        widened = {}
+        if SWOMT.export_uvs:
             try:
-                BME._write_mod_file(edited_lod_index_per_mesh=edited, out_path=mod_file)
-                exported_any = True
+                widened, _uvl = scene_sync.widen_uv_sets(asset)
+                scene_lines += _uvl
+                replaced |= set(widened)
             except Exception as e:
-                self.report({'ERROR'}, f"Export LOD{lod_n} failed: {e}")
-                return {'CANCELLED'}
+                import traceback; traceback.print_exc()
+                self.report({'WARNING'}, f"UV ranges not checked: {e}")
+        # ...also when the file's LOD0 is already the new geometry but its other LODs are still the
+        # old model's (an earlier export): told by their extents not matching the LOD0 object's
+        try:
+            replaced |= scene_sync.stale_lod_meshes(asset, src_path)
+        except Exception as e:
+            print(f"[AFoPMT] {e}")
+        lod_fill = []
+        for mi in replaced:
+            m = asset.meshes[mi]
+            o0 = BME.find_object_by_name(m.lods[0].blender_obj_name or f"{m.name}_LOD0")
+            if o0 is None:
+                continue
+            for li in range(1, len(m.lods)):
+                if BME.find_object_by_name(m.lods[li].blender_obj_name or f"{m.name}_LOD{li}") is None:
+                    d0 = next((d for n_, (o_, d) in original_data.items() if o_ is o0), o0.data)
+                    t = scene_sync.make_lod_object(o0, d0, f"{m.name}_LOD{li}", li)
+                    was_ = t.data
+                    BME._triangulate_object(t, compute_normals=context.scene.SWOMT.compute_normals_on_export)
+                    if t.data is not was_ and was_.users == 0:
+                        bpy.data.meshes.remove(was_)
+                    scene_sync.to_export_space(t, asset)
+                    m.lods[li].blender_obj_name = t.name
+                    lod_fill.append((t, m.lods[li]))
+        if lod_fill:
+            scene_lines.append("LODs made from LOD0 for " + ", ".join(sorted({f"{l.parent_mesh.name} LOD{l.index}" for t, l in lod_fill}))
+                               + " (no such LOD in the scene)")
 
-        if skipped_lods:
-            names = ', '.join(f"'{n}' LOD{li} ({oc}→{nc})" for n,li,oc,nc in skipped_lods)
-            self.report({'WARNING'},
-                f"Skipped {len(skipped_lods)} LOD(s) with changed vertex count: {names}."
-                f"Only LOD0 supports vertex count changes.")
+        # Export each LOD level in order (0 -> 3). After the first pass has
+        # written mod_file, subsequent passes read from it so each LOD level
+        # accumulates on top of the previous one.
+        exported_any = False
+        exported_meshes = set()
+        current_src = None  # None -> _write_mod_file reads SWOMT.AssetPath
+        try:
+            for lod_n in range(4):
+                edited = {}
+                for m in asset.meshes:
+                    if len(m.lods) <= lod_n:
+                        continue
+                    lod = m.lods[lod_n]
+                    obj_name = lod.blender_obj_name or f"{m.name}_LOD{lod_n}"
+                    obj = BME.find_object_by_name(obj_name)
+                    if obj is None:
+                        continue
+                    edited[m.index] = lod_n
+                    exported_meshes.add(m.index)
+                if not edited:
+                    continue
+                try:
+                    BME._write_mod_file(edited_lod_index_per_mesh=edited, out_path=mod_file,
+                                        src_path=current_src)
+                    exported_any = True
+                    current_src = mod_file
+                except Exception as e:
+                    self.report({'ERROR'}, f"Export LOD{lod_n} failed: {e}")
+                    return {'CANCELLED'}
+        finally:
+            # (the LOD objects made here stay until the paired .mcloth is written: its rows for those
+            # LODs are worked out from them. ExportAllLODs.execute removes them)
+            _lod_temps.extend(lod_fill)
+            # Always restore every object's original mesh data so the user's mesh is untouched
+            for obj_name, (obj, orig_data) in original_data.items():
+                export_data = obj.data
+                obj.data = orig_data
+                if export_data != orig_data:
+                    bpy.data.meshes.remove(export_data)
 
         if not exported_any:
-            self.report({'WARNING'}, "No LOD objects found in scene to export.")
-            return {'CANCELLED'}
+            if not (scene_lines or new_groups or scene_sync.export_skip):
+                self.report({'WARNING'}, "No LOD objects found in scene to export.")
+                return {'CANCELLED'}
+            # nothing in the scene differs from the model: the file is written as it is
+            BME._write_mod_file(edited_lod_index_per_mesh={}, out_path=mod_file)
 
         # Apply header-level patches once after all LODs are written
         for mesh in asset.meshes:
             BME._apply_header_patches(mod_file, mesh, asset, operator=self)
 
+        if widened:
+            try:
+                scene_sync.write_uv_divisors(mod_file, widened)
+            except Exception as e:
+                import traceback; traceback.print_exc()
+                self.report({'ERROR'}, f"UV scale not written: {e}")
+        # New mesh objects -> new meshes of the model
+        if new_groups:
+            try:
+                scene_lines += scene_sync.add_new_meshes(context, mod_file, operator=self)
+            except Exception as e:
+                import traceback; traceback.print_exc()
+                self.report({'ERROR'}, f"Adding new meshes failed: {e}")
+        try:
+            scene_sync.finish_created(asset, mod_file)
+            scene_lines += scene_sync.refresh_changed(asset, mod_file, exported_meshes)
+        except Exception as e:
+            print(f"[AFoPMT] {e}")
+        try:
+            scene_sync.write_totals(mod_file, set(exported_meshes))
+        except Exception as e:
+            print(f"[AFoPMT] header totals: {e}")
+        # Cluster data describes the geometry (and carries a copy of the skin weights the game
+        # deforms with), so it is rebuilt for every mesh that was written. If that fails, or the
+        # setting is off, those meshes are made plain LOD meshes instead (old behaviour).
+        # removed meshes keep their slot but lose their faces (as the upstream tool now removes them)
+        try:
+            # (a mesh removed by an older version still has its collapsed faces: it is made faceless
+            # when this export writes something anyway - an export of an untouched scene stays a copy)
+            _wrote = bool(exported_any or scene_lines or new_groups)
+            gone = scene_sync.make_faceless(mod_file, [m.index for m in asset.meshes
+                                                       if m.zeroed_out_in_session or (m.zeroed_out_in_mmb and _wrote)])
+            if gone:
+                scene_lines.append(f"{len(gone)} removed mesh(es) made faceless")
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"Removed meshes keep their (collapsed) faces: {e}")
+        try:
+            wide = scene_sync.fix_index_width(mod_file)
+            if wide:
+                scene_lines.append(f"{len(wide)} mesh(es): LOD data re-laid on the game's alignment")
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"LOD data layout not checked: {e}")
+        try:
+            idx = set(exported_meshes) | {m.index for m in asset.meshes
+                                          if m.name in scene_sync.created_meshes(asset) or m.name in scene_sync.added_templates}
+            done = False
+            if True:
+                try:
+                    rebuilt, plain = scene_sync.rebuild_cluster_data(mod_file, idx)
+                    done = True
+                    if rebuilt:
+                        scene_lines.append(f"cluster data rebuilt for {len(rebuilt)} mesh(es)")
+                    if plain:
+                        scene_lines.append(f"{len(plain)} mesh(es) written as plain LOD meshes")
+                except Exception as e:
+                    import traceback; traceback.print_exc()
+                    self.report({'WARNING'}, f"Cluster data not rebuilt ({e}); writing plain LOD meshes instead")
+            if not done:
+                plain = scene_sync.drop_cluster_data(mod_file, idx)
+                if plain:
+                    scene_lines.append(f"{len(plain)} mesh(es) written as plain LOD meshes (their old cluster data removed)")
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"Cluster data not updated: {e}")
+        if scene_lines:
+            print("[AFoPMT] " + " | ".join(scene_lines))
+            self.report({'INFO'}, " | ".join(scene_lines)[:400])
+
+        # Rewrite the paired .mcloth (if any) so the cloth vertex mapping matches this export
+        try:
+            _cloth_written = any(asset.meshes[i].name.endswith(('_CLOTH_RENDER', '_CLOTH_SIM'))
+                                 for i in exported_meshes if i < len(asset.meshes))
+            _src_cloth = None
+            if not _cloth_written and not SWOMT.force_cloth_recook:
+                from .upstream.formats import mcloth as _mc
+                _src_cloth = _mc.source_path(src_path)
+            _dst_cloth = os.path.splitext(mod_file)[0] + '.mcloth'
+            if _src_cloth:
+                # no cloth mesh was written: the cloth file is the model's own, byte for byte
+                if os.path.normcase(os.path.abspath(_dst_cloth)) != os.path.normcase(os.path.abspath(_src_cloth)):
+                    _backup(_dst_cloth)
+                    shutil.copyfile(_src_cloth, _dst_cloth)
+            else:
+                _backup(_dst_cloth)
+                _export_mcloth_for_asset(mod_file, operator=self)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'ERROR'}, f"The model was written, but its .mcloth was NOT updated ({e}): the cloth "
+                                   f"will not match the model until that is fixed")
+
+        if renames:
+            try:
+                scene_sync.write_renames(mod_file, renames)
+            except Exception as e:
+                import traceback; traceback.print_exc()
+                self.report({'ERROR'}, f"Mesh rename not written: {e}")
+
+        # Apply staged file rename
         if asset.pending_file_rename_new:
             new_file = str(Path(mod_file).parent / (asset.pending_file_rename_new + '.mmb'))
             try:
                 os.replace(mod_file, new_file)
+                _mc_out = os.path.splitext(mod_file)[0] + '.mcloth'
+                if os.path.isfile(_mc_out):
+                    os.replace(_mc_out, os.path.splitext(new_file)[0] + '.mcloth')
             except Exception as e:
                 self.report({'ERROR'}, f"Failed to rename mod file: {e}")
                 return {'FINISHED'}
+            self._drop_deleted(new_file)
+            graph_ui.after_export(context, graph_snapshot, new_file, self)
+            del scene_sync.last_dropped[:]
+            del scene_sync.last_removed_bones[:]
+            del scene_sync.last_skeleton_change[:]
             SWOMT.AssetPath = new_file
             self.report({'INFO'}, f"Exported -> {os.path.basename(new_file)}")
         else:
+            self._drop_deleted(mod_file)
+            graph_ui.after_export(context, graph_snapshot, mod_file, self)
+            del scene_sync.last_dropped[:]
+            del scene_sync.last_removed_bones[:]
+            del scene_sync.last_skeleton_change[:]
+            _follow_collection(mod_file)
             SWOMT.AssetPath = mod_file
 
         return {'FINISHED'}
 
+    def _drop_deleted(self, path):
+        """The model holds the scene's meshes and no others (see scene_sync.drop_deleted)."""
+        from . import scene_sync
+        try:
+            lines = scene_sync.drop_deleted(asset, path)
+            if lines:
+                print("[AFoPMT] " + " | ".join(lines))
+                self.report({'INFO'}, " | ".join(lines)[:400])
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'WARNING'}, f"Meshes deleted from the scene stay in the model as empty meshes: {e}")
+
+# FILE > IMPORT / EXPORT #
+from bpy_extras.io_utils import ImportHelper, ExportHelper
+
+
+class ImportAFoPModel(bpy.types.Operator, ImportHelper):
+    """Import an Avatar: Frontiers of Pandora model (.mmb): loads it and brings its meshes into the scene"""
+    bl_idname = "import_scene.afop_mmb"
+    bl_label = "Import AFoP Model"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    filename_ext = ".mmb"
+    filter_glob: bpy.props.StringProperty(default="*.mmb", options={'HIDDEN'})
+    materials: bpy.props.BoolProperty(
+        name="Build materials and textures", default=False,
+        description="After importing, build Blender materials from the model's linked graph object and "
+                    "the game's loose texture files around it (link the graph in the Graph Objects panel; "
+                    "graphs linked to this model before are remembered)")
+
+    def draw(self, context):
+        self.layout.prop(self, "materials")
+
+    def execute(self, context):
+        # LOD0 of every mesh comes in (a removed mesh as an empty object); the other LODs are the
+        # tool's business: an export makes them from LOD0 where they have to follow
+        if not os.path.isfile(self.filepath):
+            self.report({'ERROR'}, "No .mmb selected.")
+            return {'CANCELLED'}
+        context.scene.SWOMT.AssetPath = self.filepath
+        if asset is None or os.path.normcase(context.scene.SWOMT.AssetPath) != os.path.normcase(self.filepath):
+            self.report({'ERROR'}, f"Couldn't read {os.path.basename(self.filepath)}.")
+            return {'CANCELLED'}
+        from . import scene_sync
+        n = scene_sync.import_missing_lod0(context)
+        msg = f"{asset.name}: {n} mesh(es) brought into the scene" if n else f"{asset.name}: every mesh is already in the scene"
+        if self.materials:
+            try:
+                from . import extras_ui
+                g = extras_ui._linked_graph(context)
+                if not g:
+                    msg += " | no graph object linked: link one in the Graph Objects panel, then use Materials > Build"
+                else:
+                    msg += " | " + " | ".join(extras_ui.import_materials(context, g)[1])
+            except Exception as e:
+                msg += f" | materials not built: {e}"
+        self.report({'INFO'}, msg[:400])
+        return {'FINISHED'}
+
+
+class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
+    """Export the scene as an Avatar: Frontiers of Pandora model (.mmb). Works with or without a model
+    loaded: with one, it is the base (its meshes, skeleton and formats); without, the model is built
+    from the scene"""
+    bl_idname = "export_scene.afop_mmb"
+    bl_label = "Export AFoP Model"
+    bl_options = {'REGISTER'}
+
+    filename_ext = ".mmb"
+    filter_glob: bpy.props.StringProperty(default="*.mmb", options={'HIDDEN'})
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == 'MESH' for o in context.scene.objects)
+
+    def draw(self, context):
+        SWOMT = context.scene.SWOMT
+        layout = self.layout
+        if asset is None:
+            layout.label(text="No model loaded: one is built from the scene.", icon="INFO")
+        else:
+            layout.label(text=f"Model: {asset.name}", icon="MESH_DATA")
+            layout.label(text="The file is replaced; what it replaces")
+            layout.label(text="is kept once as <name>.bak")
+        box = layout.box()
+        box.label(text="Export Options")
+        box.prop(SWOMT, "compute_normals_on_export")
+        forced = _vert_count_changed()
+        for prop_name in ("export_normals", "export_weights", "export_uvs"):
+            prop_row = box.row()
+            prop_row.enabled = not forced
+            prop_row.prop(SWOMT, prop_name)
+            if forced:
+                prop_row.label(text="", icon='LOCKED')
+        box.prop(SWOMT, "export_vertex_colors")
+        box.prop(SWOMT, "export_unchanged")
+        if asset is not None and asset.bones:
+            box.prop(SWOMT, "pose_as_rest")
+        if asset and any(m.name.endswith('_CLOTH_RENDER') for m in asset.meshes):
+            box.prop(SWOMT, "cloth_donor_radius")
+            box.prop(SWOMT, "force_cloth_recook")
+        box.prop(SWOMT, "textures_to_dds")
+        box.prop(SWOMT, "texture_brightness")
+
+    def invoke(self, context, event):
+        from . import scene_sync
+        stem = (scene_sync.output_stem(asset) if asset is not None else None)
+        if not stem:
+            colls = [o.users_collection[0].name for o in context.scene.objects
+                     if o.type == 'MESH' and o.users_collection and o.users_collection[0] is not context.scene.collection]
+            stem = colls[0] if colls else (Path(bpy.data.filepath).stem if bpy.data.filepath else "model")
+        src = context.scene.SWOMT.AssetPath
+        folder = os.path.dirname(src) if src and os.path.isfile(src) else (os.path.dirname(bpy.data.filepath) or os.path.expanduser("~"))
+        self.filepath = os.path.join(folder, stem + ".mmb")
+        if asset is not None and src and os.path.isfile(src):
+            # the same file the panel's Export writes: the loaded file with 'Overwrite existing
+            # file', else its _MOD copy (or the collection's name when it was renamed)
+            self.filepath = _export_path(src, context.scene.SWOMT.overwrite_existing)
+        context.window_manager.fileselect_add(self)
+        return {'RUNNING_MODAL'}
+
+    def execute(self, context):
+        global _export_target
+        import tempfile
+        from . import scene_sync
+        if not any(o.type == 'MESH' for o in context.scene.objects):
+            self.report({'ERROR'}, "The scene has no mesh object to export.")
+            return {'CANCELLED'}
+        try:
+            _src = context.scene.SWOMT.AssetPath
+            if asset is not None and (not _src or not os.path.isfile(_src)):
+                # the model file the scene was loaded from is gone: the scene still is the model
+                self.report({'WARNING'}, f"{os.path.basename(_src) or 'The model file'} is no longer on disk: "
+                                         "the model is built from the scene")
+                globals()["asset"] = None
+            if asset is None:
+                scene_sync.prepare_without_model(context, tempfile.mkdtemp(prefix="afop_base_"))
+        except ValueError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        _export_target = bpy.path.ensure_ext(self.filepath, ".mmb")
+        try:
+            r = self._export_scene(context)
+            if r == {'FINISHED'} and context.scene.SWOMT.pose_as_rest:
+                if ExportPosedBoneMatrices.poll(context):
+                    _export_target = context.scene.SWOMT.AssetPath      # (onto the file just written)
+                    bpy.ops.object.export_posed_bone_matrices()
+                else:
+                    self.report({'WARNING'}, "Pose not written: the model's armature isn't in the scene")
+            return r
+        except RuntimeError as e:
+            self.report({'ERROR'}, str(e)[:300])
+            return {'CANCELLED'}
+        finally:
+            _export_target = None
+
+
+def _menu_import(self, context):
+    self.layout.operator(ImportAFoPModel.bl_idname, text="AFoP Model (.mmb)")
+
+
+def _menu_export(self, context):
+    self.layout.operator(ExportAFoPModel.bl_idname, text="AFoP Model (.mmb)")
+
+
 # PANELS #
 class SWOMTPanel(bpy.types.Panel):
-    """Creates a Panel in the Scene Properties window"""
-    bl_label = "AFoP Mesh Tool | Version {}.{}.{}".format(*bl_info["version"])
+    """Everything of the AFoP Mesh Tool in one panel (Scene properties), in sections"""
+    bl_label = "AFoP Mesh Tool"
     bl_idname = "OBJECT_PT_swomtpanel"
     bl_space_type = "PROPERTIES"
     bl_region_type = "WINDOW"
     bl_context = "scene"
 
+    @staticmethod
+    def _section(layout, settings, prop, title, icon):
+        """A titled box that opens and closes. -> the box to draw in, or None while it is closed."""
+        box = layout.box()
+        row = box.row()
+        is_open = getattr(settings, prop)
+        row.prop(settings, prop, text="", icon='TRIA_DOWN' if is_open else 'TRIA_RIGHT', emboss=False)
+        row.label(text=title, icon=icon)
+        return box if is_open else None
 
-    def draw(self,context):
+    def draw(self, context):
         SWOMT = context.scene.SWOMT
-
         layout = self.layout
 
-        # Update status bar
+        # ---- model ---------------------------------------------------------------------------------
+        box = layout.box()
+        if asset is None:
+            box.label(text="No model loaded", icon="MESH_DATA")
+            box.label(text="File > Import > AFoP Model (.mmb) loads one.")
+            box.label(text="File > Export builds one from the scene's meshes.")
+        else:
+            box.label(text=f"Model: {asset.name}", icon="MESH_DATA")
+            n_gone = sum(1 for m in asset.meshes if m.zeroed_out_in_mmb or m.zeroed_out_in_session)
+            box.label(text=f"{len(asset.meshes)} meshes" + (f" ({n_gone} removed)" if n_gone else "")
+                      + (f", {len(asset.bones)} bones" if asset.bones else ""))
+            box.label(text="File > Export > AFoP Model (.mmb) writes the scene over it (.bak kept).")
+            if _vert_count_changed():
+                box.label(text="Vertex counts changed: transfer weights from the original mesh", icon='INFO')
+
+        # ---- graph objects ---------------------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_graph", "Graph object (.mgraphobject)", "NODETREE")
+        if sec is not None:
+            try:
+                graph_ui.draw_graph_section(sec, context)
+            except Exception as e:
+                sec.label(text=f"Graph section: {e}"[:120], icon="ERROR")
+
+        # ---- materials -------------------------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_materials", "Materials and textures", "MATERIAL")
+        if sec is not None:
+            try:
+                from . import extras_ui
+                extras_ui.draw_materials(sec, context)
+            except Exception as e:
+                sec.label(text=f"Materials: {e}"[:120], icon="ERROR")
+
+        # ---- mesh and skeleton tools -----------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_tools", "Mesh and skeleton tools", "TOOL_SETTINGS")
+        if sec is not None:
+            row = sec.row(align=True)
+            row.operator("object.compute_normals", text="Compute Normals", icon="NORMALS_FACE")
+            row.operator("object.clear_custom_normals", text="Clear Normals", icon="REMOVE")
+            if asset is not None and asset.bones:
+                sec.operator("object.merge_skeletons", text="Add bones from another .mmb...", icon="BONE_DATA")
+
+        # ---- dangle physics --------------------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_physics", "Dangle physics (.mreflex, experimental)", "PHYSICS")
+        if sec is not None:
+            try:
+                from . import extras_ui
+                extras_ui.draw_physics(sec, context)
+            except Exception as e:
+                sec.label(text=f"Dangle physics: {e}"[:120], icon="ERROR")
+
+        # ---- game config: force LOD0 -----------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_config", "Game config (force LOD0)", "PREFERENCES")
+        if sec is not None:
+            if asset is None:
+                sec.label(text="Import a model first.", icon="INFO")
+            else:
+                force_row = sec.row(align=True)
+                cfg_selected = bool(SWOMT.force_lod0_cfg_path.strip())
+                btn_text = "Update lod_presets.cfg" if cfg_selected else "Generate lod_presets.cfg"
+                force_row.operator("object.force_lod0", text=btn_text, icon='FILE_NEW')
+                force_row.operator("object.browse_lod_presets_cfg", text="", icon='FILEBROWSER')
+                if cfg_selected:
+                    force_row.operator("object.clear_lod_presets_cfg", text="", icon='REMOVE')
+                if SWOMT.force_lod0_output_path:
+                    if cfg_selected:
+                        sec.label(text="Updated: " + SWOMT.force_lod0_output_path, icon='INFO')
+                    else:
+                        sec.label(text="Place the generated file at:", icon='INFO')
+                        sec.label(text=r"...\AFOP\rogue\modules\core\graphobject\lod_presets.cfg")
+
+        # ---- the add-on ------------------------------------------------------------------------------
+        row = layout.row(align=True)
+        row.label(text="Version {}.{}.{}".format(*bl_info["version"]))
         if _update_status is None and _update_error is None:
-            row = layout.row()
-            row.operator("object.check_for_updates", text="Check for Updates", icon="FILE_REFRESH")
+            row.operator("object.check_for_updates", text="Check for updates", icon="FILE_REFRESH")
         elif _update_error:
-            row = layout.row()
-            row.label(text=f"Update check failed", icon="ERROR")
-            row.operator("object.check_for_updates", text="Retry", icon="FILE_REFRESH")
+            row.label(text="update check failed", icon="ERROR")
+            row.operator("object.check_for_updates", text="", icon="FILE_REFRESH")
         elif _update_status == "up_to_date":
-            row = layout.row()
-            row.label(text="Tool is up to date", icon="CHECKMARK")
+            row.label(text="up to date", icon="CHECKMARK")
             row.operator("object.check_for_updates", text="", icon="FILE_REFRESH")
         else:
-            # update available
-            box = layout.box()
-            box.label(text=f"Update available: {_update_status}", icon="INFO")
-            row = box.row()
-            row.operator("object.apply_update", text="Update Now", icon="IMPORT")
-            row.operator("object.check_for_updates", text="", icon="FILE_REFRESH")
+            row.label(text=f"{_update_status}", icon="INFO")
+            row.operator("object.apply_update", text="Update", icon="IMPORT")
 
-        layout.separator()
-        row = layout.row(align=True)
-        row.prop(SWOMT, "AssetPath", text="Asset Path")
-        row.operator("object.browse_mmb_file", text="", icon="FILE_FOLDER")
-        layout.prop(SWOMT, "overwrite_existing")
-
-        layout.separator()
-        row = layout.row()
-        row.operator("object.compute_normals", text="Compute Normals", icon="NORMALS_FACE")
-        row.operator("object.clear_custom_normals", text="Clear Normals", icon="REMOVE")
-
-        layout.separator()
-        row = layout.row()
-        if asset:
-            row.label(text=asset.name)
-            row.operator("object.rename_mmb_file", text="", icon="GREASEPENCIL")
-            layout.separator()
-            layout.label(text="Import", icon='IMPORT')
-            imp_row = layout.row(align=True)
-            for lod_n in range(4):
-                any_lod_exists = any(len(m.lods) > lod_n for m in asset.meshes if m.lods)
-                btn = imp_row.row(align=True)
-                btn.enabled = any_lod_exists
-                btn.operator(f"object.import_all_lod{lod_n}s", text=f"LOD{lod_n}")
-            layout.separator()
-            layout.label(text="Export", icon='EXPORT')
-            exp_row = layout.row()
-            exp_row.scale_y = 1.5
-            exp_row.enabled = any(
-                len(m.lods) > lod_n and bpy.data.objects.get(
-                    m.lods[lod_n].blender_obj_name if m.lods[lod_n].blender_obj_name else f"{m.name}_LOD{lod_n}"
-                ) is not None
-                for m in asset.meshes if m.lods
-                for lod_n in range(len(m.lods))
-            )
-            exp_row.operator("object.export_all_lods", text="Export All LODs")
-            pose_row = layout.row()
-            pose_row.scale_y = 1.2
-            arm_obj = bpy.data.objects.get(asset.name) if asset else None
-            pose_row.enabled = arm_obj is not None and arm_obj.type == 'ARMATURE'
-            pose_row.operator("object.export_posed_bone_matrices",
-                              text="Export Pose as New Rest Pose", icon="ARMATURE_DATA")
-            force_row = layout.row(align=True)
-            cfg_selected = bool(SWOMT.force_lod0_cfg_path.strip())
-            btn_text = "Update 'lod_presets.cfg' file (Force LOD0)" if cfg_selected else "Generate 'lod_presets.cfg' file (Force LOD0)"
-            force_row.operator("object.force_lod0", text=btn_text, icon='FILE_NEW')
-            force_row.operator("object.browse_lod_presets_cfg", text="", icon='FILEBROWSER')
-            if cfg_selected:
-                force_row.operator("object.clear_lod_presets_cfg", text="", icon='REMOVE')
-            if SWOMT.force_lod0_output_path:
-                info_box = layout.box()
-                if cfg_selected:
-                    info_box.label(text="Updated file:", icon='INFO')
-                    info_box.label(text=SWOMT.force_lod0_output_path)
-                else:
-                    info_box.label(text="Place generated file at:", icon='INFO')
-                    info_box.label(text=r"...\AFOP\rogue\modules\core\graphobject\lod_presets.cfg")
-
-            # Export Options collapsible box
-            forced = _vert_count_changed()
-            box = layout.box()
-            row = box.row()
-            row.prop(SWOMT, "export_options_expanded",
-                     icon='TRIA_DOWN' if SWOMT.export_options_expanded else 'TRIA_RIGHT',
-                     icon_only=True, emboss=False)
-            row.label(text="Export Options")
-            if SWOMT.export_options_expanded:
-                box.prop(SWOMT, "compute_normals_on_export")
-                normals_row = box.row()
-                if forced:
-                    normals_row.enabled = False
-                    normals_row.prop(SWOMT, "export_normals")
-                    normals_row.label(text="", icon='LOCKED')
-                else:
-                    normals_row.prop(SWOMT, "export_normals")
-                weights_row = box.row()
-                if forced:
-                    weights_row.enabled = False
-                    weights_row.prop(SWOMT, "export_weights")
-                    weights_row.label(text="", icon='LOCKED')
-                else:
-                    weights_row.prop(SWOMT, "export_weights")
-                box.prop(SWOMT, "export_vertex_colors")
-                uvs_row = box.row()
-                if forced:
-                    uvs_row.enabled = False
-                    uvs_row.prop(SWOMT, "export_uvs")
-                    uvs_row.label(text="", icon='LOCKED')
-                else:
-                    uvs_row.prop(SWOMT, "export_uvs")
-
-            # Warn if any LOD1-3 across all meshes has a changed vert count
-            if forced:
-                tip_row = layout.row()
-                tip_row.label(text="Tip: Transfer Weights from original mesh", icon='INFO')
-            lod_vc_changed = []
-            for m in asset.meshes:
-                for li, l in enumerate(m.lods):
-                    if li == 0:
-                        continue
-                    obj_name = l.blender_obj_name if l.blender_obj_name else f"{m.name}_LOD{li}"
-                    obj = bpy.data.objects.get(obj_name)
-                    if obj is not None and len(obj.data.vertices) != l.vertex_count:
-                        lod_vc_changed.append(li)
-            if lod_vc_changed:
-                skipped_str = ', '.join(f"LOD{li}" for li in sorted(set(lod_vc_changed)))
-                warn_row = layout.row()
-                warn_row.label(
-                    text=f"Only LOD0 supports vertex count changes - {skipped_str} will be skipped.",
-                    icon='ERROR')
-            for mi, m in enumerate(asset.meshes):
-                expanded = SWOMT.mesh_expanded[mi] if mi < 32 else True
-                mesh_row = layout.row()
-                mesh_box = mesh_row.box()
-                name_row = mesh_box.row()
-                name_row.prop(SWOMT, "mesh_expanded", index=mi, text="",
-                              icon='TRIA_DOWN' if expanded else 'TRIA_RIGHT', emboss=False)
-                name_row.label(text=m.name, icon="MESH_ICOSPHERE")
-                rename_op = name_row.operator("object.rename_mesh", text="", icon="GREASEPENCIL")
-                rename_op.mesh_index = mi
-                if expanded:
-                    for li,l in enumerate(m.lods):
-                        row = mesh_box.row()
-                        row.label(text = f"LOD{li} - {l.vertex_count}", icon = "CON_SIZELIKE")
-                        lod_import_button = row.operator("object.import_lod")
-                        lod_import_button.lod_index = li
-                        lod_import_button.mesh_index = mi
-                        obj_name = l.blender_obj_name if l.blender_obj_name else f"{m.name}_LOD{li}"
-                        lod_export_row = row.row()
-                        lod_export_row.enabled = bpy.data.objects.get(obj_name) is not None
-                        lod_export_button = lod_export_row.operator("object.export_lod")
-                        lod_export_button.lod_index = li
-                        lod_export_button.mesh_index = mi
-                    # Bone slot remap section
-                    if m.mesh_bones:
-                        bs_expanded = SWOMT.bone_slots_expanded[mi] if mi < 32 else True
-                        bone_header = mesh_box.row()
-                        bone_header.prop(SWOMT, "bone_slots_expanded", index=mi, text="",
-                                         icon='TRIA_DOWN' if bs_expanded else 'TRIA_RIGHT', emboss=False)
-                        bone_header.label(text="Bone Slots", icon="BONE_DATA")
-                        add_op = bone_header.operator("object.add_mesh_bone", text="", icon="ADD")
-                        add_op.mesh_index = mi
-                        if bs_expanded:
-                            bone_box = mesh_box.box()
-                            mesh_bones_list = list(m.mesh_bones.keys())
-                            added_indices = {idx for idx, _ in m.pending_bone_additions}
-                            for si, skel_idx in enumerate(mesh_bones_list):
-                                bone_name = asset.bones[skel_idx].name if skel_idx < len(asset.bones) else str(skel_idx)
-                                is_added = skel_idx in added_indices
-                                pending_remap = m.pending_bone_remaps.get(si)
-                                if is_added:
-                                    label = bone_name + " +"
-                                elif pending_remap is not None:
-                                    label = bone_name + " *"
-                                else:
-                                    label = bone_name
-                                slot_row = bone_box.row()
-                                slot_row.label(text=f"[{si}] {label}", icon="GROUP_BONE")
-                                remap_op = slot_row.operator("object.remap_mesh_bone", text="Remap")
-                                remap_op.mesh_index = mi
-                                remap_op.slot_index = si
-                                if is_added:
-                                    slot_row.enabled = False
 
 class ComputeNormals(bpy.types.Operator):
     """Compute normals for the selected mesh object (Original normals are preserved on export)"""
@@ -4167,7 +7236,8 @@ class ApplyUpdate(bpy.types.Operator):
         for url, filename in [
             (_LOD_CFG_URL, _LOD_CFG_FILENAME),
             (_MMB_JSON_URL, _MMB_JSON_FILENAME),
-        ]:
+            (_MCLOTH_PY_URL, _MCLOTH_PY_FILENAME),
+        ] + _GRAPH_URLS:
             ok, err = _download_data_file(url, filename)
             if not ok:
                 warnings.append(f"{filename}: {err}")
@@ -4182,11 +7252,7 @@ class ApplyUpdate(bpy.types.Operator):
 
 
 class ExportPosedBoneMatrices(bpy.types.Operator):
-    """
-    Export the armature's current pose.
-
-    Use this after posing the armature in 'Pose Mode'.
-    """
+    """Export the armature's current pose. Use this after posing the armature in 'Pose Mode'."""
     bl_idname = "object.export_posed_bone_matrices"
     bl_label = "Export Pose as New Rest Pose"
     bl_options = {'REGISTER'}
@@ -4234,15 +7300,10 @@ class ExportPosedBoneMatrices(bpy.types.Operator):
         posed_bones = {pb.name for pb in arm_obj.pose.bones if _is_posed(pb)}
 
         # Patch skeleton section in a copy of the file bytes.
-        mod_file = _mod_file_output(src_path, overwrite=SWOMT.overwrite_existing)
+        mod_file = _export_path(src_path, overwrite=SWOMT.overwrite_existing)
+        _backup(mod_file)
 
-        # Start from existing _MOD if present, otherwise original
-        base_path = src_path
-        mod_candidate = os.path.splitext(src_path)[0] + "_MOD.mmb"
-        if os.path.isfile(mod_candidate):
-            base_path = mod_candidate
-
-        with open(base_path, 'rb') as f:
+        with open(src_path, 'rb') as f:
             file_data = bytearray(f.read())
 
         patched_skel = 0
@@ -4380,6 +7441,8 @@ class ExportPosedBoneMatrices(bpy.types.Operator):
         for mesh in asset.meshes:
             BME._apply_header_patches(mod_file, mesh, asset, operator=self)
 
+        _follow_collection(mod_file)
+
         SWOMT.AssetPath = mod_file
         self.report({'INFO'},
             f"Pose exported: {patched_skel} skeleton bone(s) ({len(posed_bones)} posed), "
@@ -4387,35 +7450,70 @@ class ExportPosedBoneMatrices(bpy.types.Operator):
         return {'FINISHED'}
 
 
+try:
+    from . import graph_ui   # .mgraphobject support (Graph Objects panel; mgraph.py + ffbv2.py)
+except Exception as _graph_err:  # (files missing after an update: fetched on the next start)
+    print(f"[AFoPMT] graph object support not available ({_graph_err}) - restart Blender after the "
+          f"missing files download.")
+
+    class _NoGraphs:
+        """Stands in for graph_ui when its files are missing: every hook does nothing."""
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+    graph_ui = _NoGraphs()
+
+# (one way in and one way out: File > Import / Export > AFoP Model. The older load / import-LOD /
+# export-LOD operators are not registered)
 classes=[SWOMTSettings,
-         BrowseMMBFile,
          BrowseLodPresetsCfg,
          ClearLodPresetsCfg,
          ComputeNormals,
          ClearNormals,
-         ImportAllLOD0s,
-         ImportAllLOD1s,
-         ImportAllLOD2s,
-         ImportAllLOD3s,
-         ExportAllLODs,
          ForceLOD0,
          RemapMeshBone,
          AddMeshBone,
+         MergeSkeletons,
+         MergeSkeletonsPickBones,
+         AddBonesFromVertexGroups,
          CheckForUpdates,
          ApplyUpdate,
          SWOMTPanel,
-         LoadMMB,
-         ImportLOD,
-         ExportLOD,
+         GenerateLODs,
+         ScaleUVs,
          RenameMesh,
-         SelectMGraphObject,
-         RenameMMBFile,
-         SelectMGraphObjectFilePatch,
-         ExportPosedBoneMatrices]
+         ExportPosedBoneMatrices,
+         RemoveMesh,
+         RevertMesh]
+
+# Cloth: upstream's newer .mcloth code (cloth_export.py) in place of the older functions above
+def _sim_free_slot_flags(orig_vc, sim_name=None):
+    from . import cloth_export
+    return cloth_export._sim_free_slot_flags(orig_vc, sim_name)
+
+
+def _export_mcloth_for_asset(out_mmb_path, operator=None):
+    from . import cloth_export
+    return cloth_export._export_mcloth_for_asset(out_mmb_path, operator=operator)
+
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
+    for c in (ImportAFoPModel, ExportAFoPModel):
+        bpy.utils.register_class(c)
+    bpy.types.TOPBAR_MT_file_import.append(_menu_import)
+    bpy.types.TOPBAR_MT_file_export.append(_menu_export)
+    try:
+        from . import decl_io
+        decl_io.install()
+    except Exception as e:
+        print(f"[AFoPMT] declaration-driven vertex code not installed: {e}")
+    graph_ui.register()
+    try:
+        from . import extras_ui
+        extras_ui.register()
+    except Exception as e:
+        print(f"[AFoPMT] materials / dangle physics not available: {e}")
     bpy.types.Scene.SWOMT = bpy.props.PointerProperty(type=SWOMTSettings)
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
@@ -4425,6 +7523,16 @@ def register():
     _check_data_files()
 
 def unregister():
+    bpy.types.TOPBAR_MT_file_import.remove(_menu_import)
+    bpy.types.TOPBAR_MT_file_export.remove(_menu_export)
+    for c in (ImportAFoPModel, ExportAFoPModel):
+        bpy.utils.unregister_class(c)
+    try:
+        from . import extras_ui
+        extras_ui.unregister()
+    except Exception as e:
+        print(f"[AFoPMT] {e}")
+    graph_ui.unregister()
     for c in classes:
         bpy.utils.unregister_class(c)
     if _on_load_post in bpy.app.handlers.load_post:
