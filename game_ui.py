@@ -226,6 +226,9 @@ def _build_finish():
         _build["ok"], _build["note"] = done
         print(f"[AFoPMT] {done[1]}")
     _forget_misses()
+    _links["state"] = None
+    if done and done[0] and not bpy.app.background:   # (a new list: its graph objects are read next)
+        bpy.app.timers.register(lambda: (start_links(), None)[1], first_interval=0.5)
     _redraw()
 
 
@@ -241,8 +244,9 @@ def start_build(wait=False):
     """Starts reading the file list. wait=True (no window: tests, scripts) reads it here and now."""
     if building():
         return False
-    _build.update(stop=False, text="Starting", frac=0.0, done=None, note="")
     import threading
+    import time
+    _build.update(stop=False, text="Starting", frac=0.0, done=None, note="", began=time.monotonic())
     t = threading.Thread(target=_build_worker, name="afop-file-list", daemon=True)
     _build["thread"] = t
     t.start()
@@ -282,6 +286,131 @@ class AMTGameIndex(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# ---- the graph links: which graph objects draw which models (read after the file list) -----------
+_links = {"thread": None, "stop": False, "text": "", "frac": 0.0, "done": None, "note": "", "ok": True,
+          "state": None, "asked": False}
+
+
+def links_reading():
+    t = _links["thread"]
+    return t is not None and t.is_alive()
+
+
+def links_state():
+    if _links["state"] is None:
+        try:
+            _links["state"] = GP.links_state()
+        except Exception:                      # noqa: BLE001
+            _links["state"] = {"ready": False, "graphs": 0}
+    return _links["state"]
+
+
+def _links_worker():
+    def prog(text, frac):
+        _links["text"], _links["frac"] = text, max(0.0, min(1.0, frac))
+    try:
+        res = GP.build_links(prog, cancel=lambda: _links["stop"])
+        _links["done"] = (True, f"{res['graphs']:,} graph objects and compound nodes known"
+                                + (f" ({res['reused']:,} unchanged, not read again)" if res.get("reused") else "")
+                                + ": a model's materials are found whichever one draws it"
+                                + (f" ({res['unread']:,} unreadable)" if res["unread"] else ""))
+    except (GP.Cancelled, GP.PullError) as e:
+        _links["done"] = (False, str(e))
+    except Exception as e:                     # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        _links["done"] = (False, f"The graph objects couldn't be read: {e}")
+
+
+def _links_finish():
+    done = _links["done"]
+    _links["thread"], _links["done"], _links["state"] = None, None, None
+    if done:
+        _links["ok"], _links["note"] = done
+        print(f"[AFoPMT] {done[1]}")
+    try:
+        from . import extras_ui
+        extras_ui._found_graphs.clear()       # (graphs found before may now be found better)
+    except Exception:                          # noqa: BLE001
+        pass
+    _redraw()
+
+
+def _links_timer():
+    if links_reading():
+        _redraw()
+        return 0.5
+    _links_finish()
+    return None
+
+
+def start_links(wait=False):
+    """Reads the game's graph objects for the models they name, in the background (wait=True: here
+    and now). Not while the file list is being built."""
+    if links_reading() or building():
+        return False
+    import threading
+    import time
+    _links.update(stop=False, text="Starting", frac=0.0, done=None, note="", asked=True, began=time.monotonic())
+    t = threading.Thread(target=_links_worker, name="afop-graph-links", daemon=True)
+    _links["thread"] = t
+    t.start()
+    if wait:
+        t.join()
+        _links_finish()
+    else:
+        bpy.app.timers.register(_links_timer, first_interval=0.5)
+    return True
+
+
+def stop_links(wait=False):
+    _links["stop"] = True
+    t = _links["thread"]
+    if wait and t is not None:
+        t.join(20)
+
+
+def _maybe_start_links():
+    """Once a session, when the file list is ready and the graph objects haven't been read for it:
+    start reading them (a timer, not from inside a panel's drawing)."""
+    if _links["asked"] or bpy.app.background:
+        return
+    _links["asked"] = True
+
+    def later():
+        try:
+            if GP.ready() and state()["ready"] and not links_state()["ready"]:
+                start_links()
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] graph objects not read: {e}")
+        return None
+    bpy.app.timers.register(later, first_interval=1.0)
+
+
+class AMTGameLinks(bpy.types.Operator):
+    """Read every graph object of the game (a few minutes, in the background) to note which models each one draws - so a model whose graph object is named differently still gets its materials and textures"""
+    bl_idname = "amt.game_links"
+    bl_label = "Read Graph Objects"
+
+    def execute(self, context):
+        if not start_links(wait=bpy.app.background):
+            self.report({'INFO'}, "Already reading, or the file list is being built")
+            return {'CANCELLED'}
+        if bpy.app.background:
+            self.report({'INFO'} if _links["ok"] else {'ERROR'}, _links["note"])
+        return {'FINISHED'}
+
+
+class AMTGameLinksStop(bpy.types.Operator):
+    """Stop reading the graph objects (they are read from the start next time)"""
+    bl_idname = "amt.game_links_stop"
+    bl_label = "Stop"
+
+    def execute(self, context):
+        stop_links()
+        return {'FINISHED'}
+
+
 class AMTGameIndexStop(bpy.types.Operator):
     """Stop reading the file list. Archive sets already read are kept, so building again carries on from there"""
     bl_idname = "amt.game_index_stop"
@@ -293,18 +422,22 @@ class AMTGameIndexStop(bpy.types.Operator):
 
 
 def graphs_for_model(rel, limit=12):
-    """Graph objects the game has whose name has the model's in it."""
+    """Graph objects the game has that draw the model: those that name it inside (once the graph
+    objects have been read), then those whose name has the model's in it."""
     stem = os.path.splitext(os.path.basename(rel))[0].lower()
-    return [n for n in GP.search(stem, ".mgraphobject", 40)
-            if stem in os.path.basename(n).lower()][:limit]
+    out = list(GP.graphs_drawing(stem))
+    out += [n for n in GP.search(stem, ".mgraphobject", 40)
+            if stem in os.path.basename(n).lower() and n not in out]
+    return out[:limit]
 
 
 class AMTGameImport(bpy.types.Operator):
-    """Pull this model from the game into your folder of loose game files (with its cloth file and the graph objects named after it) and import it"""
+    """Pull this model from the game into your folder of loose game files (with its cloth file and its graph objects) and import it, with its materials and textures"""
     bl_idname = "amt.game_import"
     bl_label = "Import From Game"
 
     name: bpy.props.StringProperty()
+    source: bpy.props.StringProperty(description="A graph object or compound node to take the materials from")
 
     def execute(self, context):
         root = GP.SETTINGS.get("out") or ""
@@ -312,17 +445,26 @@ class AMTGameImport(bpy.types.Operator):
             self.report({'ERROR'}, "Choose the folder pulled files go into first.")
             return {'CANCELLED'}
         rel = self.name
-        want = [rel, os.path.splitext(rel)[0] + ".mcloth"] + graphs_for_model(rel)
+        want = [rel, os.path.splitext(rel)[0] + ".mcloth"] + graphs_for_model(rel) + ([self.source] if self.source else [])
         got, lines = pull_many(want, root)
         model = next((p for p in got if p.lower().endswith(".mmb")), None)
         if model is None:
             self.report({'ERROR'}, "; ".join(lines) or "The model couldn't be read from the game.")
             return {'CANCELLED'}
-        r = bpy.ops.import_scene.afop_mmb(filepath=model)
+        from . import extras_ui
+        extras_ui.auto_materials.last = (0, [])
+        src = next((p for p in got if self.source and GP.norm(p).endswith(GP.norm(self.source))), None)
+        extras_ui.PREFERRED_SOURCE[0] = (os.path.normcase(os.path.abspath(model)), src) if src else None
+        try:
+            r = bpy.ops.import_scene.afop_mmb(filepath=model)
+        finally:
+            extras_ui.PREFERRED_SOURCE[0] = None
         graphs = [p for p in got if p.lower().endswith(".mgraphobject")]
         gs = context.scene.amt_game
-        gs.last = (f"{os.path.basename(model)} imported; {len(graphs)} graph object(s) pulled"
-                   + (": " + ", ".join(os.path.basename(g) for g in graphs[:3]) + (" ..." if len(graphs) > 3 else "") if graphs else ""))
+        n_mat, mat_lines = extras_ui.auto_materials.last
+        gs.last = (f"{os.path.basename(model)} imported; " + (mat_lines[0] if mat_lines else "no materials"))
+        if len(mat_lines) > 1:
+            print("[AFoPMT] " + " | ".join(mat_lines))
         self.report({'INFO'}, gs.last)
         return r
 
@@ -359,7 +501,7 @@ def _apply_search(gs):
     text = gs.search.strip()
     if not text or not GP.ready() or building():
         return
-    ext = {"MMB": ".mmb", "GRAPH": ".mgraphobject", "ANY": None}[gs.kind]
+    ext = {"MMB": ".mmb", "GRAPH": ".mgraphobject", "COMPOUND": ".mcompoundnode", "ANY": None}[gs.kind]
     found = GP.search(text, ext, MAX_RESULTS + 1)
     gs.more = len(found) > MAX_RESULTS
     for n in found[:MAX_RESULTS]:
@@ -396,13 +538,52 @@ class AMTGameSettings(bpy.types.PropertyGroup):
                                      description="Words of a game file's name or path, e.g. 'banshee bridle'")
     kind: bpy.props.EnumProperty(name="Kind", update=_on_search, default="MMB", items=[
         ("MMB", "Models", "Models (.mmb): Import pulls one and loads it"),
-        ("GRAPH", "Graph objects", "Graph objects (.mgraphobject)"),
+        ("GRAPH", "Graph objects", "Graph objects (.mgraphobject): choose one to see the models it draws"),
+        ("COMPOUND", "Compound nodes", "Compound nodes (.mcompoundnode), where many props are drawn: choose one to see its models"),
         ("ANY", "Any file", "Every game file")])
     results: bpy.props.CollectionProperty(type=AMTGameResult)
     result_index: bpy.props.IntProperty()
     more: bpy.props.BoolProperty()
     setup_open: bpy.props.BoolProperty(default=False)
     last: bpy.props.StringProperty()
+
+
+SOURCE_KINDS = (".mgraphobject", ".mcompoundnode")
+_models_of = {}
+
+
+def models_of_source(name):
+    """The models a graph object or compound node draws (its own mesh nodes, and those of the
+    compounds it places), as the game's list names them: ([game path], why none). Read once."""
+    hit = _models_of.get(name.lower())
+    if hit is not None:
+        return hit
+    try:
+        from .upstream.formats import mgraph as UM
+        data = GP.read(name)
+        if not data or data[:4] != UM.MAGIC:
+            res = ([], "Not a graph file the tool can read")
+        else:
+            refs = list(UM.referenced_meshes(data))
+            for comp in UM.referenced_compounds(data)[:24]:
+                try:
+                    cd = GP.read(comp)
+                    if cd and cd[:4] == UM.MAGIC:
+                        refs += UM.referenced_meshes(cd)
+                except GP.PullError:
+                    pass
+            out = []
+            for r in refs:
+                hit_ = GP.find(r)
+                if hit_ and hit_[0] not in out:
+                    out.append(hit_[0])
+            res = (out, None if out else "It names no model the game has")
+    except GP.PullError as e:
+        res = ([], str(e))
+    if len(_models_of) > 200:
+        _models_of.clear()
+    _models_of[name.lower()] = res
+    return res
 
 
 class AMT_UL_game(bpy.types.UIList):
@@ -416,6 +597,23 @@ class AMT_UL_game(bpy.types.UIList):
             sub.operator("amt.game_import", text="Import", icon="IMPORT").name = item.name
         else:
             sub.operator("amt.game_pull", text="Pull", icon="IMPORT").name = item.name
+
+
+def _clock(secs):
+    secs = max(0, int(secs))
+    return "%d:%02d" % (secs // 60, secs % 60) if secs < 3600 else "%d:%02d:%02d" % (secs // 3600, secs // 60 % 60, secs % 60)
+
+
+def bar_text(state, lead=""):
+    """'<lead>NN%  (elapsed, about M:SS left)': the time left once there's enough to go on (a few
+    seconds in, and some way along)."""
+    import time
+    frac = state.get("frac") or 0.0
+    secs = time.monotonic() - state.get("began", time.monotonic())
+    txt = "%s%d%%  (%s" % (lead, int(frac * 100), _clock(secs))
+    if secs >= 5 and 0.02 <= frac < 1:
+        txt += ", about %s left" % _clock(secs * (1 - frac) / frac)
+    return txt + ")"
 
 
 def _short(p, n=46):
@@ -448,10 +646,11 @@ def draw_game(lay, context):
         if building():
             r = box.row(align=True)
             if hasattr(r, "progress"):
-                r.progress(factor=_build["frac"], text="%s  %d%%" % (_build["text"], int(_build["frac"] * 100)))
+                r.progress(factor=_build["frac"], text=bar_text(_build))
             else:
-                r.label(text="%s  %d%%" % (_build["text"], int(_build["frac"] * 100)), icon="TIME")
+                r.label(text=bar_text(_build), icon="TIME")
             r.operator("amt.game_index_stop", text="", icon="CANCEL")
+            box.label(text=_short(_build["text"], 64), icon="TIME")       # (what it is doing right now)
             box.label(text="You can keep working while this runs.", icon="INFO")
         elif st["extractor"] and st["packs"]:
             r = box.row()
@@ -462,13 +661,43 @@ def draw_game(lay, context):
         box.label(text=_short(_build["note"], 64), icon="CHECKMARK" if _build["ok"] else "ERROR")
     if not st["ready"] or building():
         return
+    # the graph links: read once per file list, in the background
+    if links_reading():
+        r = box.row(align=True)
+        if hasattr(r, "progress"):
+            r.progress(factor=_links["frac"], text=bar_text(_links, "Graph objects: "))
+        else:
+            r.label(text=bar_text(_links, "Graph objects: "), icon="TIME")
+        r.operator("amt.game_links_stop", text="", icon="CANCEL")
+        box.label(text=_short(_links["text"], 64), icon="TIME")
+    elif not links_state()["ready"]:
+        _maybe_start_links()
+        r = box.row()
+        r.operator("amt.game_links", text="Read graph objects (finds every model's materials)", icon="FILE_REFRESH")
+        if _links["note"]:
+            box.label(text=_short(_links["note"], 64), icon="CHECKMARK" if _links["ok"] else "ERROR")
     r = lay.row(align=True)
     r.prop(gs, "search", text="", icon="VIEWZOOM")
     r.prop(gs, "kind", text="")
     if len(gs.results):
         lay.template_list("AMT_UL_game", "", gs, "results", gs, "result_index", rows=min(8, max(3, len(gs.results))))
         if 0 <= gs.result_index < len(gs.results):
-            lay.label(text=_short(gs.results[gs.result_index].name, 60), icon="FILE_FOLDER")
+            sel = gs.results[gs.result_index].name
+            lay.label(text=_short(sel, 60), icon="FILE_FOLDER")
+            if sel.lower().endswith(SOURCE_KINDS):
+                models, why = models_of_source(sel)
+                box = lay.box()
+                if models:
+                    box.label(text=f"Draws {len(models)} model(s) - import one with this file's materials:", icon="MESH_DATA")
+                    for m in models[:12]:
+                        r = box.row(align=True)
+                        r.label(text=_short(os.path.basename(m), 40))
+                        op = r.operator("amt.game_import", text="Import", icon="IMPORT")
+                        op.name, op.source = m, sel
+                    if len(models) > 12:
+                        box.label(text=f"... and {len(models) - 12} more")
+                else:
+                    box.label(text=why or "It draws no model", icon="INFO")
         if gs.more:
             lay.label(text=f"The first {MAX_RESULTS} are shown: add a word to narrow it down.", icon="INFO")
     elif gs.search.strip():
@@ -481,7 +710,7 @@ def draw_game(lay, context):
         lay.label(text=_short(e, 70), icon="ERROR")
 
 
-classes = (AMTGameResult, AMTGameSettings, AMTGameFolder, AMTGameDetect, AMTGameIndex, AMTGameIndexStop, AMTGameImport, AMTGamePull, AMT_UL_game)
+classes = (AMTGameResult, AMTGameSettings, AMTGameFolder, AMTGameDetect, AMTGameIndex, AMTGameIndexStop, AMTGameLinks, AMTGameLinksStop, AMTGameImport, AMTGamePull, AMT_UL_game)
 
 
 def register():
@@ -497,6 +726,7 @@ def register():
 
 def unregister():
     stop_build(wait=True)
+    stop_links(wait=True)
     MG.GAME_PULL[0] = None
     try:
         del bpy.types.Scene.amt_game

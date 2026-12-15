@@ -54,7 +54,7 @@ The exported `.mmb` takes the name of the model's collection in Blender. Rename 
 - **One panel.** *AFoP Mesh Tool* in Scene properties holds everything, in sections that open and close: the model, graph objects, materials and textures, mesh and skeleton tools, dangle physics, game config (force LOD0), and the version row.
 - **Graph object: load one, press Update.** The section is two buttons: *Load .mgraphobject...* (reads the file, writes nothing; loading another replaces it) and *Update* (writes it; every model export does too). A closed *More* box holds the rest: *Find* (lists the graph objects under the game folder that name the loaded model), shader names, the last change log and editing the graph by hand.
 - **From the upstream tool (refactor-dev v0.1.139)**, working on loose files:
-  - *Materials*: **AFoP Materials and Physics > Build from <graph>** (or tick *Build materials and textures* in the import dialog) builds Blender materials for the model's meshes from its graph object, using upstream's shader profiles. Textures are looked up by their game path in the game folders the graph sits in (blue/, dlc1/...); the game's STF textures are converted to a .dds in an `afop_textures` folder next to the .blend (nothing is written into the game folders). A built material's own game textures are left alone on export; an image you swap in is picked up as before.
+  - *Materials*: **a model is imported with its materials and textures** (*Load materials and textures* in the import dialog, on by default; **Find and load materials** in the panel does it again). The model's graph object is found the way upstream finds it - by name (the model's own name, then names that start alike, then names sharing words), then by what is inside: it has to name this very model and hold textures - among the linked graph, the loose game files (`<top folder>/graph objects/`), and the game itself when *From the game* is set up; a model drawn by several graphs gets each mesh from the graph that has it. Textures that aren't among the loose files are pulled from the game. The same graph object is **loaded in the Graph Objects section** (*Load its graph object* in the import dialog, on by default), ready for Update; when several graphs draw the model the best is loaded and the others are listed switched off. Nothing is written until Update or an export. A graph that draws **another** model is said so under its name, with **Use in place of <model>**: on Update that model's mesh nodes are pointed at the loaded model (a graph that draws several models asks which one; the others are left as they are). **Cloth, physics and skeleton** (a box under the loaded graph): a graph names the model's `.mcloth` on a `prefab:Cloth` node, its `.mreflex` on a `prefab:Reflex` node and its skeleton's model on a `prefab:Skeleton` node. The box lists them, each file editable (a game path) with a button to use the loaded model's own file. On Update, when the model's file name changed or the model takes another's place in the graph, the Cloth and Reflex nodes that named the old model's files (exactly `<model>.mcloth`, `<model>.mreflex` or `<model>_reflex.mreflex`) are pointed at this model's, asset name included - *Cloth follows the model*, *Dangle physics follows the model*, and *Only when the file is there* (on: a node is left alone, with a note, when the model has no such file beside it). A `prefab:AnimSys` node's `.manimsys` belongs to the rig and is never touched. **Build from <graph>** builds from a graph you choose, using upstream's shader profiles. Textures are looked up by their game path in the game folders the graph sits in (blue/, dlc1/...); the game's STF textures are converted to a .dds in an `afop_textures` folder next to the .blend (nothing is written into the game folders). A built material's own game textures are left alone on export; an image you swap in is picked up as before.
   - *Banshee patterns*: with a banshee loaded, **Apply Banshee Pattern...** takes a `banshee_pattern_data_*` file from the loose game files.
   - *Dangle physics*: the model's `.mreflex` (same name, next to it) is read on import; gravity, force response, stiffness, motion retention and angular limits of each dangle node can be edited and saved (a `_MOD` copy, or over the file with *Overwrite existing file*). Experimental upstream too.
   - *Vertex rows from the declaration*: positions, weights and bone indices are read and written from the mesh's own vertex declaration instead of being guessed from the row size (older code remains as a fallback).
@@ -128,3 +128,93 @@ A model is drawn in the game by the mesh nodes of its graph objects: each node n
 Names are no longer limited to the old name's length in graph objects, file names or new meshes. Renaming an existing mesh inside the .mmb still is, because that name is patched in place.
 
 Graph files are read and written by `ffbv2.py` (the ffBV2 reader/compiler from Pandora Paint), which reads the game's graph objects into their authored SJSON (an unedited one compiles back to the game's exact bytes) and checks that edited text still compiles. The tool works on loose files: the ones you pick, and - for shader names, compound pins and the graph finder - the game folder a picked file sits in. Files that aren't there can be pulled from the installed game (see *From the game*).
+
+## Bones named by other nodes (0.1.119)
+
+Gear graph objects hold bone names outside their mesh nodes: bone selectors (for locators and cloth
+collision shapes), the bones a `TransformSkeleton` moves, braid capsules. They are never edited.
+When a graph draws only your model and one of them names a bone the model's skeleton doesn't have,
+**Update** now says so, node by node, so a from-scratch model that dropped a bone doesn't silently
+lose an attachment point or a collision shape.
+
+## What the whole-game graph scan settled (0.1.120)
+
+A scan of all 22,750 graph objects (730 kinds of node) checked what a mesh node is wired to:
+
+- **Out of a mesh node.** About 1,300 links leave mesh nodes: into collision joins
+  (`SkinnedMeshCollJoin`, `MeshCollJoin`), weak-point `MeshCollector`s, `ArrayCreate`, groups - and
+  into `Cloth` nodes (pins 1000+ simulation mesh, 2000+ render mesh). When **Update** removes a mesh
+  node, each of those inputs is now handed to a node of a mesh that stays (a different one for each
+  input of the same collector while there are enough), and the log says so; when none is left to take
+  its place the log says that instead.
+- **Cloth.** A `Cloth` node none of whose meshes is left is removed with them (its cloth file is for
+  meshes that are gone); whatever took its skeleton from the cloth takes it from the cloth's own
+  skeleton input. A `Cloth` node that keeps only one of a simulation / render pair is kept and
+  reported. A model that keeps its cloth meshes is untouched.
+- **Into a mesh node.** Pins 0 (Visibility), 4 (Cast Shadows), 14 (Weather Mask), 16 (Should Only
+  Cast Shadows) and 17 (First Person) are where the game switches meshes: fed by `Not` / `And`,
+  compounds such as *third person visibility* and *torso_gear_visibility*, and - in gear - by
+  `GearInputs_Inside`. New nodes are copies of an existing node of the model, so they keep all of it.
+- **`GearInputs_Inside`** (in 2,587 graphs) hands gear its skeleton (output 100, to mesh pin 1 and
+  Reflex pin 2), the Skeleton node's input (135-137), two switches (150, 151), the per-item shader
+  values (152-158, 160, 161, 164, into shader pins) and two Reflex settings (162, 163). It is never
+  edited.
+- **Textures.** 45,337 texture pins hold a fixed file; 2,508 are fed by a node instead (gear and
+  weapon customisation, paint, camo). Those are left to the game unless you choose to override them.
+- **Bone names** also sit in compound and selector inputs and in braid nodes; all are checked by the
+  bone warning above.
+
+### Gear inputs, by name (0.1.121)
+
+In a mesh node's pin list a link from `GearInputs_Inside` now says what it carries, from the shader's
+own name for the pin it feeds across the game's gear graphs: *Dirt Amount*, *Dirt Roughness*,
+*WaterHeightDynamic*, *WaterHeightRaw*, *WetnessAmount*, *Stain Intensity / Color / Roughness /
+Style*, the skeleton, and the two visibility switches. The game sets them per item while it runs.
+
+## Game textures read from the right place (0.1.122)
+
+A game texture (an STF file, usually named `.dds`) is a 76-byte header, then its mips in blocks -
+smallest first, each block the size its mip table gives (rounded up to 16 bytes) - then a trailer
+of 8 to 20 bytes. Earlier versions counted the full-size mip back from the end of the file, so the
+trailer shifted every large texture by a few bytes and it imported as coloured noise. The full-size
+mip is now counted forward from the header; checked on 80 game textures, each of which now lines up
+exactly with the half-size mip stored before it. Converted copies go to a new folder
+(`afop_textures/2`), so the broken ones made before are not reused - re-import to get clean
+textures. BC1 textures are marked opaque, as the game treats them: BC1's see-through texels are
+black in colour and only appeared as holes in Blender.
+
+## Models the game draws grey say so (0.1.126)
+
+Some models have no textures of their own: the only graph that draws them gives them Snowdrop's placeholder textures (default grey, flat normal). `fa_banshee_prop` is one: only a quest prototype graph draws it, with `px_basic` and the placeholders. The import log now says so, so a grey model isn't taken for a failed import.
+
+## Faster graph reading, and progress bars you can trust (0.1.125)
+
+- **Reading graph objects is faster.** The search for model and compound names inside each file is about 70 times faster (same results). Files are read in the order they lie on disk, on up to 8 threads.
+- **Only what changed is read again.** After a game update, the add-on reads only the graph objects and compound nodes whose place or size in the archives changed. The rest carry over from last time. (The first read after installing this version still reads everything once.)
+- **The file-list bar moves with the clock.** Each archive set gets a share of the bar by the size of its file table, so the base game's big table no longer sits at a few percent for most of the build. Each step's share comes from how long it took last time, and from earlier archive sets in the same run. The bar never goes backwards.
+- **Time left** shows beside both bars once there's enough to estimate from.
+
+## Props drawn by compound nodes, Banshee patterns from the game, and importing from a graph (0.1.124)
+
+- **Props drawn by a compound node** now come in dressed. Many props have no graph object of their own: they're drawn inside a `.mcompoundnode` that a bigger graph places. The background read ("Read graph objects…") now reads compound nodes too, so the tool knows which compounds draw each model and which graphs use each compound. If no graph object dresses a mesh, the tool looks for a compound that names the model, takes the materials from it (or from the graph that uses it, which carries the real values), and says so in the import log.
+- **Banshee patterns from the game.** The Banshee panel lists every pattern file in the game by name. Choose one and press Apply: the tool pulls it, plus the colour pattern, control and coat texture it names. "Pattern file..." still opens a loose file.
+- **A Banshee's own pattern on import.** When a Banshee's graph object names a colour pattern and control by ID, the tool finds those files and applies them. It finds them through the pattern files, or by the ID inside the files themselves.
+- **Import from a graph object or compound node.** In "From the game", choose the kind "Graph objects" or "Compound nodes" and select one. The panel lists the models it draws, including those in the compounds it places. Each has an Import button that takes the materials from the file you chose.
+
+## Faster panel, and materials for models whose graph object is named differently (0.1.123)
+
+- **The panel redraws quickly again.** Every look-up of a node in a graph object read the whole
+  graph again, so drawing the panel took time in proportion to the square of the graph's size - on a
+  big gear graph a few tenths of a second per redraw, and opening a dropdown redraws the panel
+  several times. The graph's index is now kept between look-ups (and made again whenever a node is
+  added or removed): the same panel draws in about 3 ms instead of 150.
+- **A model whose graph object has another name gets its materials.** The tool finds a model's
+  graph object by name; many aren't named like their model (a prop or item graph is often named for
+  the item, e.g. a rifle drawn by `..._assault_rifle_interactable`). Once the file list is built,
+  the tool now reads every graph object of the game once, in the background, and notes which
+  models each one draws (a small file beside the file list; pulling files goes on meanwhile). It
+  starts by itself once a session when the file list is ready, with progress and a stop button in
+  Game Files; a new file list (the game updated) means reading them again. Import then finds a
+  model's graph object whatever it is called.
+- Cloth-simulation meshes (`..._CLOTH_SIM`) get no material: the game simulates them and never draws
+  them.

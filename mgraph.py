@@ -481,7 +481,10 @@ class GraphFile:
                 out.append((dp, self.pin_name(nid, dp), a, sp, "Constant",
                             value_text(v), _sval(src.get("valueType")) or "", value_kind(v)))
             else:
-                out.append((dp, self.pin_name(nid, dp), a, sp, self.label(a), "", "", "link"))
+                desc = self.label(a)
+                if st == "native:GearInputs_Inside" and sp in GEAR_INPUTS:
+                    desc = f"Gear input {sp}: {GEAR_INPUTS[sp]}"
+                out.append((dp, self.pin_name(nid, dp), a, sp, desc, "", "", "link"))
         return out
 
     def settings(self):
@@ -1149,11 +1152,13 @@ def _copy_nodes_from(gf, src_gf, nid):
     gl = gf.doc._nodes_list()
     new = gf.doc.new_id()
     gl.append((("br", str(new)), copy.deepcopy(L[idx[nid]][1])))
+    getattr(gf.doc, "_touch", lambda: None)()
     have = set(gf.doc._index())
     for a, sp, dp in src_gf.doc.inputs(nid):
         if src_gf.type(a) == "native:Constant":
             na = gf.doc.new_id()
             gl.append((("br", str(na)), copy.deepcopy(L[src_gf.doc._index()[a]][1])))
+            getattr(gf.doc, "_touch", lambda: None)()
             gf.doc.connect(na, sp, new, dp)
         elif a in have and gf.type(a) == src_gf.type(a):
             gf.doc.connect(a, sp, new, dp)
@@ -1306,11 +1311,246 @@ def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=Non
     return log
 
 
+# ---- the files that go with a model: its cloth, its dangle physics, its skeleton ---------------------------------
+# A graph names them on nodes of their own, which the model's mesh nodes take their pose from:
+#   prefab:Cloth     filename   = .../<model>.mcloth          assetName = <model>
+#   prefab:Reflex    reflexFile = .../<model>[_reflex].mreflex  assetName = <model>[_reflex]
+#   prefab:Skeleton  MMAFile    = .../<model>.mmb   (renamed with the model by sync_model)
+# (prefab:AnimSys names a .manimsys: the rig's animations, not the model's - never touched.)
+COMPANIONS = {"prefab:Cloth": ("cloth", "filename", ".mcloth"),
+              "prefab:Reflex": ("reflex", "reflexFile", ".mreflex"),
+              "prefab:Skeleton": ("skeleton", "MMAFile", ".mmb")}
+COMPANION_LABEL = {"cloth": "Cloth", "reflex": "Dangle physics", "skeleton": "Skeleton"}
+
+
+def companions(gf):
+    """[(node id, kind, field, path, assetName or None)] for the graph's Cloth, Reflex and
+    Skeleton nodes."""
+    out = []
+    for nid in gf.ids():
+        c = COMPANIONS.get(gf.type(nid))
+        if not c:
+            continue
+        n = gf.node(nid)
+        v = n.get(c[1])
+        an = n.get("assetName")
+        out.append((nid, c[0], c[1], _sval(v) or "", _sval(an) if an else None))
+    return out
+
+
+def _file_stem(path):
+    return os.path.splitext(os.path.basename(str(path).replace("\\", "/")))[0].lower()
+
+
+def companion_of(path, kind, stems):
+    """Which of these models (stems) a Cloth / Reflex file is the companion of: the model's own
+    name, or - dangle physics - the name with _reflex. -> the stem, or None. (Exact names only: a
+    graph that draws model and model_low has a cloth file for each.)"""
+    base = _file_stem(path)
+    for s in sorted((s.lower() for s in stems if s), key=len, reverse=True):
+        if base == s or (kind == "reflex" and base == s + "_reflex"):
+            return s
+    return None
+
+
+def set_companion(gf, nid, path):
+    """Points a Cloth / Reflex / Skeleton node at this file (a game path), its assetName following
+    the file's name. -> True when something changed."""
+    c = COMPANIONS.get(gf.type(nid))
+    if not c or gf.readonly:
+        return False
+    n = gf.node(nid)
+    path = str(path).replace("\\", "/").strip()
+    changed = False
+    v = n.get(c[1])
+    if v and v[0] == "str" and v[1] != path:
+        gf.doc.set_field(nid, c[1], ("str", path, v[2]))
+        changed = True
+    an = n.get("assetName")
+    want = os.path.splitext(os.path.basename(path))[0]
+    if an and an[0] == "str" and want and an[1].lower() != want.lower():
+        gf.doc.set_field(nid, "assetName", ("str", want, an[2]))
+        changed = True
+    if changed:
+        gf.dirty = True
+    return changed
+
+
+def sync_companions(gf, stems, new_stem, model_path, kinds=("cloth", "reflex"), need_file=True):
+    """After the model's file was renamed (or this model took another's place in the graph): the
+    Cloth and Reflex nodes that named the old model's files are pointed at this model's - the
+    same kind of file, named after it, beside it. `stems`: the names the nodes' model went by.
+    need_file: only when that file is there on disk. -> [lines]."""
+    log = []
+    here = os.path.dirname(os.path.abspath(model_path))
+    rel = game_path(model_path)
+    rel_dir = rel.rsplit("/", 1)[0] if rel and "/" in rel else None
+    try:
+        on_disk = {f.lower(): f for f in os.listdir(here)}
+    except OSError:
+        on_disk = {}
+    for nid, kind, _field, path, _an in companions(gf):
+        if kind not in kinds or not path:
+            continue
+        old = companion_of(path, kind, stems)
+        if old is None or old == new_stem.lower():
+            continue
+        tail = _file_stem(path)[len(old):]                       # ("" or "_reflex")
+        ext = os.path.splitext(path)[1]
+        name = new_stem + tail + ext
+        label = COMPANION_LABEL[kind]
+        real = on_disk.get(name.lower())
+        if real is None and kind == "reflex":                    # (either way of naming it)
+            alt = new_stem + ("" if tail else "_reflex") + ext
+            real = on_disk.get(alt.lower())
+            name = alt if real else name
+        if real is None and need_file:
+            log.append(f"NOTE - node {nid} ({label}) still names {os.path.basename(path)}: this model has no "
+                       f"{name} beside it. Put one there, or set the file under 'Cloth, physics and skeleton'")
+            continue
+        base = path.replace("\\", "/").rsplit("/", 1)
+        new_path = (rel_dir + "/" if rel_dir else (base[0] + "/" if len(base) == 2 else "")) + (real or name)
+        if set_companion(gf, nid, new_path):
+            log.append(f"node {nid} ({label}): {os.path.basename(path)} -> {new_path}")
+    return log
+
+
 def main_model(gf):
     """The model most of a graph's mesh nodes show (its stem), or None."""
     c = collections.Counter(model_stem(_sval(gf.node(i).get("ModelFile"))) for i in gf.mesh_nodes())
     c.pop("", None)
     return c.most_common(1)[0][0] if c else None
+
+
+# What native:GearInputs_Inside hands a piece of gear, by output (from every gear graph of the game:
+# where each output goes, and the shader's own name for the pin it feeds). The game sets these per
+# item at run time; they are never edited.
+GEAR_INPUTS = {
+    100: "skeleton", 132: "skeleton (second)", 138: "skeleton (third)",
+    135: "skeleton input", 136: "skeleton input", 137: "skeleton input",
+    150: "visibility switch", 151: "visibility switch (first person)",
+    152: "Dirt Amount", 153: "Dirt Roughness", 154: "WaterHeightDynamic", 155: "WaterHeightRaw",
+    156: "WetnessAmount", 158: "Stain Intensity", 159: "Stain Color", 160: "Stain Roughness",
+    161: "Stain Style", 164: "Stain Style", 162: "physics setting (Reflex 305)", 163: "physics setting (Reflex 303)",
+    178: "customisation data",
+}
+
+_BONE_NAME = re.compile(r"^[CLR]_[A-Za-z0-9_]+$")
+CLOTH_MESH_PINS = range(1000, 3000)       # a Cloth node's simulation (1000+) and render (2000+) meshes
+
+
+def _short(gf, nid):
+    t = gf.type(nid)
+    return t.split(":")[-1] if t else "?"
+
+
+def hand_on_outputs(gf, nid, heirs, handed=None):
+    """A mesh node about to be removed may feed other nodes: collision joins, mesh collectors (weak
+    points), arrays, groups (in the game's graphs: about 1,300 such links). Each of those inputs is
+    handed to a node of a mesh that stays - a different one for each input of the same node while
+    there are enough - so the collector is not left with a hole. A Cloth node's meshes are not
+    handed on (its cloth file is for the meshes it had): see drop_orphan_cloth. -> [lines]."""
+    log = []
+    handed = handed if handed is not None else {}
+    for sp, b, dp in list(gf.doc.outputs(nid)):
+        kind = _short(gf, b)
+        if kind == "Cloth":
+            continue
+        used = handed.setdefault(b, set())
+        already = {a for a, _sp, _dp in gf.doc.inputs(b)}
+        heir = next((h for h in heirs if h not in used and h not in already and h != nid), None)
+        if heir is None:
+            log.append(f"node {b} ({kind}) pin {dp}: took the removed mesh node {nid}, and no other mesh is "
+                       f"left to take its place there")
+            continue
+        gf._edit()
+        gf.doc.disconnect(a=nid, sp=sp, b=b, dp=dp)
+        gf.doc.connect(heir, sp, b, dp)
+        used.add(heir)
+        log.append(f"node {b} ({kind}) pin {dp}: now takes mesh node {heir} "
+                   f"({_sval(gf.node(heir).get('MeshName')) or '?'}) in place of the removed {nid}")
+    return log
+
+
+def drop_orphan_cloth(gf):
+    """A Cloth node none of whose meshes is left (they were removed with the model's old meshes)
+    simulates nothing, and its cloth file is for meshes that are gone: it is removed. What took
+    the cloth's skeleton from it is given the skeleton the cloth itself took (pin 9). A Cloth node
+    that kept some of its meshes is left alone, with a line saying which it lost. -> [lines]."""
+    log = []
+    for nid in list(gf.ids()):
+        if _short(gf, nid) != "Cloth":
+            continue
+        ins = list(gf.doc.inputs(nid))
+        meshes = [(a, dp) for a, _sp, dp in ins if dp in CLOTH_MESH_PINS]
+        if meshes:
+            pairs = {dp % 1000 for _a, dp in meshes}
+            lone = [k for k in pairs if not ({1000 + k, 2000 + k} <= {dp for _a, dp in meshes})]
+            if lone:
+                log.append(f"node {nid} (Cloth): {len(lone)} of its cloth pieces lost its render or its "
+                           f"simulation mesh - check the cloth in game")
+            continue
+        skel = next(((a, sp) for a, sp, dp in ins if dp == 9), None)
+        gf._edit()
+        for sp, b, dp in list(gf.doc.outputs(nid)):
+            gf.doc.disconnect(a=nid, sp=sp, b=b, dp=dp)
+            if skel is not None:
+                gf.doc.connect(skel[0], skel[1], b, dp)
+                log.append(f"node {b} ({_short(gf, b)}) pin {dp}: takes its skeleton straight from node {skel[0]} "
+                           f"now, not through the removed cloth")
+        name = _sval(gf.node(nid).get("filename")) or ""
+        gf.remove(nid)
+        log.append(f"node {nid} (Cloth{': ' + os.path.basename(name) if name else ''}): none of its meshes is in "
+                   f"the model any more, so it is removed")
+    return log
+
+
+def bone_references(gf):
+    """Bones a graph's nodes name: [(node id, node kind, where, bone name)]. From the kinds of node
+    seen in the game's gear graphs: a bone selector's name pin, the bones a TransformSkeleton moves,
+    and any field whose name says bone (RuntimeBoundsOverrideBone, myBoneToAttachTo...). These are
+    never edited here - reconcile() says when the model has no such bone."""
+    out = []
+
+    def walk(v, where):
+        # a tagged value tree: find ('k', 'BoneName') keys and the string beside them
+        if isinstance(v, tuple) and len(v) >= 2 and v[0] == "S" and isinstance(v[1], list):
+            for item in v[1]:
+                if isinstance(item, tuple) and len(item) == 2:
+                    key, val = item
+                    kname = key[1] if isinstance(key, tuple) and len(key) > 1 and key[0] == "k" else None
+                    if kname and "bone" in str(kname).lower() and value_kind(val) == "str":
+                        b = _sval(val)
+                        if b and _BONE_NAME.match(b):
+                            out.append((nid, short, f"{where}.{kname}", b))
+                    else:
+                        walk(val, where)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, where)
+
+    for nid in gf.ids():
+        t = gf.type(nid)
+        short = t.split(":")[-1] if t else "?"
+        node = gf.node(nid)
+        for fname, v in node.items():
+            if fname == "type":
+                continue
+            if "bone" in fname.lower() and value_kind(v) == "str":
+                b = _sval(v)
+                if b and _BONE_NAME.match(b):
+                    out.append((nid, short, fname, b))
+            elif isinstance(v, tuple) and v and v[0] == "S":
+                walk(v, fname)
+        if "BoneSelector" in short or short in ("Compound", "LocalCompound", "TypeSelectByLabel"):
+            for a, _sp, dp in gf.doc.inputs(nid):
+                if gf.type(a) == "native:Constant":
+                    src = gf.node(a)
+                    if value_kind(src.get("value")) == "str":
+                        b = _sval(src.get("value"))
+                        if b and _BONE_NAME.match(b):
+                            out.append((nid, short, f"pin {dp}", b))
+    return out
 
 
 def reconcile(gf, stems, meshes, add=(), remove_unknown=False, bones=None, original=None, original_stems=(),
@@ -1347,6 +1587,7 @@ def reconcile(gf, stems, meshes, add=(), remove_unknown=False, bones=None, origi
         except ValueError as e:
             log.append(f"mesh {name}: no node added ({e})")
     if remove_unknown:
+        handed = {}
         for name, nids in list(by_name.items()):
             if have.get(name) is not None:
                 continue
@@ -1354,9 +1595,12 @@ def reconcile(gf, stems, meshes, add=(), remove_unknown=False, bones=None, origi
                 log.append(f"mesh {name}: not in the model, but its node is the only one for the model: kept")
                 continue
             for nid in nids:
+                log += hand_on_outputs(gf, nid, [i for n, ids in by_name.items() if n != name and have.get(n) is not None
+                                                 for i in ids], handed)
                 gf.remove(nid)
                 log.append(f"mesh {name}: not in the model{'' if name in have else ' any more'}, node {nid} removed")
             del by_name[name]
+        log += drop_orphan_cloth(gf)
     if bones is not None:
         low = {b.lower() for b in bones}
         for nid in gf.nodes_for_model(stems):
@@ -1365,6 +1609,20 @@ def reconcile(gf, stems, meshes, add=(), remove_unknown=False, bones=None, origi
                 gf.doc.set_field(nid, "RuntimeBoundsOverrideBone", ("str", "", ""))
                 gf.dirty = True
                 log.append(f"node {nid}: RuntimeBoundsOverrideBone '{v}' isn't a bone of the model: cleared")
+        # (only where this model is all the graph draws: in a graph of several models the bone may
+        # be another model's)
+        alone = set(gf.mesh_nodes()) <= set(gf.nodes_for_model(stems))
+        lacking = {}
+        for nid, kind, where, bone in (bone_references(gf) if alone else ()):
+            if bone.lower() not in low and kind != "MeshSkinned":
+                names = lacking.setdefault((nid, kind), [])
+                if bone not in names:
+                    names.append(bone)
+        for (nid, kind), names in lacking.items():   # (one line a node: a Skeleton node can list dozens)
+            shown = ", ".join(f"'{b}'" for b in names[:4]) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
+            log.append(f"node {nid} ({kind}) names the bone{'s' if len(names) > 1 else ''} {shown}, which the "
+                       f"model doesn't have: what it does with {'them' if len(names) > 1 else 'it'} (a locator, a "
+                       f"collision shape, a bone moved by the game) won't work")
     return log
 
 

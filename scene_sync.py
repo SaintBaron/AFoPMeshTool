@@ -1304,8 +1304,18 @@ def mark_created(name):
     _pending_created.add(name)
 
 
+def _created_store(asset, guess=False):
+    """Where the list of meshes this tool made is kept: the model's collection - or, for a model
+    whose objects sit straight in the scene with no collection of their own, the scene."""
+    c = model_collection(asset, guess=guess)
+    if c is not None or asset is None:
+        return c
+    sc = _bpy().context.scene
+    return sc if (guess or sc.get(MODEL_KEY) == asset.name) else None
+
+
 def created_meshes(asset):
-    c = model_collection(asset)
+    c = _created_store(asset)
     have = set(c.get(CREATED_KEY, [])) if c is not None else set()
     return have | _pending_created
 
@@ -1322,9 +1332,9 @@ def finish_created(asset, path):
                 write_stats(path, i)
             except Exception as e:             # noqa: BLE001
                 print(f"[AFoPMT] header values for {m.name}: {e}")
-    c = model_collection(asset, guess=bool(names))
+    c = _created_store(asset, guess=bool(names))
     if c is not None:
-        if names and not c.get(MODEL_KEY):
+        if names and (not c.get(MODEL_KEY) or c is _bpy().context.scene):
             c[MODEL_KEY] = asset.name
         c[CREATED_KEY] = sorted(names & {m.name for m in sk.meshes})
     _pending_created.clear()

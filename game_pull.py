@@ -29,6 +29,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import types
 
 from . import sdf_archive
@@ -523,6 +524,351 @@ def index_path():
     return os.path.join(INDEX_DIR[0] or os.path.expanduser("~"), "afop_mesh_tool_game_files.sqlite")
 
 
+# ---- which graph objects draw which models ---------------------------------------------------------
+# A model's graph object is found by its name first. Many aren't named like their model (a prop's
+# graph is often named for the item: an assault rifle drawn by "..._assault_rifle_interactable"), so
+# every graph object of the game is read once, in the background, and the models each one names are
+# kept in a small file of their own - beside the file list, never inside it, so pulling files goes
+# on while it is read. It belongs to one file list: a new list (the game updated) means reading again.
+LINKS_VERSION = 2
+_MMB_REF = re.compile(rb"[A-Za-z0-9_\-\[\]\(\) ./\\]{1,240}?\.mmb(?![A-Za-z0-9_])", re.I)
+_COMPOUND_REF = re.compile(rb"[A-Za-z0-9_\-\[\]\(\) ./\\]{1,240}?\.mcompoundnode(?![A-Za-z0-9_])", re.I)
+SOURCE_EXTS = (".mgraphobject", ".mcompoundnode")   # (what can dress a model: graph objects and compound nodes)
+
+
+def links_path():
+    return os.path.join(INDEX_DIR[0] or os.path.expanduser("~"), "afop_mesh_tool_graph_links.sqlite")
+
+
+def _list_stamp():
+    """What the graph links were read from: the file list's archive sets and their versions."""
+    try:
+        con = _db()
+        try:
+            rows = sorted(con.execute("SELECT pack, toc_id, version FROM packs").fetchall())
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return ""
+    return json.dumps(rows) if rows else ""
+
+
+def links_state():
+    """{"ready": the links belong to the file list as it is, "graphs": how many were read}."""
+    out = {"ready": False, "graphs": 0}
+    if not os.path.isfile(links_path()) or not os.path.isfile(index_path()):
+        return out
+    try:
+        con = sqlite3.connect(links_path(), timeout=5)
+        try:
+            meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return out
+    out["graphs"] = int(meta.get("graphs") or 0)
+    out["ready"] = meta.get("version") == str(LINKS_VERSION) and meta.get("stamp") == _list_stamp() != ""
+    return out
+
+
+_PATH_CHARS = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-[]() ./\\"
+_PATH_SET = frozenset(_PATH_CHARS)
+_WORD_SET = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_NOT_PATH = bytes(range(256)).translate(None, _PATH_CHARS)
+
+
+def find_paths(data, ext, low=None):
+    """Every path in `data` that ends in `ext` (lower case, with its dot), as written. The same
+    finds as the patterns _MMB_REF / _COMPOUND_REF, but searched for by their ending, so about 70
+    times faster: the run of path characters before the ending (at most 240), never reaching back
+    into the path found before it. `low`: data.lower(), if it is already made."""
+    if not data:
+        return []
+    low = data.lower() if low is None else low
+    out, n, prev, pos = [], len(ext), 0, low.find(ext)
+    while pos >= 0:
+        end = pos + n
+        if end < len(low) and low[end] in _WORD_SET:        # (".mmbx" doesn't end a path: the run goes on)
+            pos = low.find(ext, pos + 1)
+            continue
+        lo = max(prev, pos - 240)
+        seg = low[lo:pos]
+        if len(seg.translate(None, _NOT_PATH)) == len(seg):
+            start = lo                                      # (all path characters)
+        else:
+            i = len(seg)
+            while i > 0 and seg[i - 1] in _PATH_SET:
+                i -= 1
+            start = lo + i
+        if start < pos:
+            out.append(data[start:end])
+            prev = end
+            pos = low.find(ext, end)
+        else:
+            pos = low.find(ext, pos + 1)
+    return out
+
+
+def _refs(data, ext, low=None):
+    out = set()
+    for raw in find_paths(data, ext, low):
+        p = raw.decode("latin-1").replace("\\", "/").strip().lstrip("./ ").lower()
+        if p:
+            out.add((p.rsplit("/", 1)[-1][:-len(ext)], p))
+    return out
+
+
+def model_refs(data, low=None):
+    """The model files a graph object's (or compound node's) bytes name: {(file stem, path as
+    written, lower case)}."""
+    return _refs(data, b".mmb", low)
+
+
+def compound_refs(data, low=None):
+    """The compound nodes a graph object's (or compound node's) bytes name: {(stem, path)}."""
+    return _refs(data, b".mcompoundnode", low)
+
+
+# ---- how long things took last time (to make the progress bars move evenly) ---------------------------
+def _timing_path():
+    return os.path.join(INDEX_DIR[0] or os.path.expanduser("~"), "afop_mesh_tool_timing.json")
+
+
+def load_timing():
+    try:
+        with open(_timing_path(), encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: float(v) for k, v in d.items() if isinstance(v, (int, float)) and v > 0}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_timing(**rates):
+    d = load_timing()
+    for k, v in rates.items():
+        if v and v > 0:
+            d[k] = (d[k] * 0.3 + v * 0.7) if k in d else v     # (mostly the latest run)
+    try:
+        os.makedirs(os.path.dirname(_timing_path()), exist_ok=True)
+        with open(_timing_path(), "w", encoding="utf-8") as f:
+            json.dump(d, f)
+    except OSError:
+        pass
+
+
+def _workers():
+    return max(2, min(8, (os.cpu_count() or 4)))
+
+
+def _sig(pack, slices):
+    """What says a file is unchanged since it was last read: where it is, and its sizes."""
+    return pack + "|" + slices
+
+
+def build_links(progress=None, cancel=None, workers=None):
+    """Reads every graph object and compound node of the game and notes the models (and compound
+    nodes) each one names. Files that haven't changed since the last read (same place in the same
+    archive, same sizes) aren't read again: their finds are carried over. Read in the order they lie
+    on disk, on a few threads. Written to a new file that replaces the old one at the end, so a stop
+    or a crash leaves the old one whole. progress(text, fraction): the fraction counts bytes read.
+    -> {"graphs", "links", "unread", "reused"}."""
+    import concurrent.futures
+    progress = progress or (lambda text, frac: None)
+    workers = workers or _workers()
+    stamp = _list_stamp()
+    if not stamp:
+        raise PullError("There is no file list yet: build it first")
+    con = _db()
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
+            _write_names(con)
+        rows = []
+        for ext in SOURCE_EXTS:
+            rows += con.execute("SELECT f.name, f.pack, f.dds_index, f.slices FROM names n JOIN files f ON f.low = n.low "
+                                "WHERE n.ext = ?", (ext,)).fetchall()
+    finally:
+        con.close()
+    total = len(rows)
+    # what the last read found, for the files that haven't changed
+    old = {}
+    old_path = links_path()
+    if os.path.isfile(old_path):
+        try:
+            oc = sqlite3.connect(old_path, timeout=5)
+            try:
+                if (oc.execute("SELECT 1 FROM sqlite_master WHERE name = 'seen'").fetchone()
+                        and dict(oc.execute("SELECT key, value FROM meta").fetchall()).get("version") == str(LINKS_VERSION)):
+                    old = dict(oc.execute("SELECT name, sig FROM seen WHERE ok = 1"))
+            finally:
+                oc.close()
+        except sqlite3.Error:
+            old = {}
+    keep = [r for r in rows if old.get(r[0]) == _sig(r[1], r[3])]
+    todo = [r for r in rows if old.get(r[0]) != _sig(r[1], r[3])]
+
+    def place(r):                              # (archive, data file, offset: the order on disk)
+        try:
+            first = json.loads(r[3])[0]
+            return (r[1], first[6], first[5])
+        except (ValueError, IndexError, TypeError):
+            return (r[1], 0, 0)
+
+    def size(r):
+        try:
+            return sum(x[1] for x in json.loads(r[3])) or 1
+        except (ValueError, TypeError):
+            return 1
+    todo.sort(key=place)
+    sizes = [size(r) for r in todo]
+    all_bytes = float(sum(sizes)) or 1.0
+    tmp = links_path() + ".new"
+    if os.path.exists(tmp):
+        os.remove(tmp)
+    out = sqlite3.connect(tmp)
+    out.execute("PRAGMA synchronous=OFF")
+    out.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    out.execute("CREATE TABLE links (stem TEXT, model TEXT, graph TEXT)")         # (graph: or compound node)
+    out.execute("CREATE TABLE uses (graph TEXT, compound TEXT)")               # (which compounds a source uses)
+    out.execute("CREATE TABLE seen (name TEXT PRIMARY KEY, sig TEXT, ok INTEGER)")   # (what was read, from where)
+
+    def one(row):
+        name, pack, dds_index, slices = row
+        t = sdf_archive
+        sl = json.loads(slices)
+        asset = t.Asset(name=name, hash=0, dds_index=dds_index, unk=0, data_slices=[
+            t.DataSlice(decompressed_size=x[0], compressed_size=x[1], is_compressed=bool(x[2]),
+                        is_oodle=bool(x[3]), is_encrypted=bool(x[4]), offset=x[5], index=x[6],
+                        page_sizes=x[7]) for x in sl])
+        try:
+            data = _archive(pack).extract(asset)
+            low = data.lower()
+            return name, (model_refs(data, low), compound_refs(data, low))
+        except Exception:                      # noqa: BLE001 (one unreadable graph doesn't stop the rest)
+            return name, None
+    done, links, unread, batch = 0, 0, 0, []
+    began = time.monotonic()
+    try:
+        # carried over: copied straight from the last read
+        if keep:
+            out.execute("ATTACH DATABASE ? AS old", (old_path,))
+            out.execute("CREATE TEMP TABLE keep (name TEXT PRIMARY KEY)")
+            out.executemany("INSERT INTO temp.keep VALUES (?)", [(r[0],) for r in keep])
+            out.execute("INSERT INTO links SELECT l.stem, l.model, l.graph FROM old.links l JOIN temp.keep k ON k.name = l.graph")
+            out.execute("INSERT INTO uses SELECT u.graph, u.compound FROM old.uses u JOIN temp.keep k ON k.name = u.graph")
+            out.executemany("INSERT INTO seen VALUES (?, ?, 1)", [(r[0], _sig(r[1], r[3])) for r in keep])
+            out.commit()
+            out.execute("DETACH DATABASE old")
+            links = out.execute("SELECT COUNT(*) FROM links").fetchone()[0]
+        if keep and not todo:
+            progress("Nothing in the game's graph objects changed since they were last read", 1.0)
+        read_bytes, last = 0, 0.0
+        step = max(32, workers * 16)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            for i in range(0, len(todo), step):
+                if cancel and cancel():
+                    raise Cancelled("Stopped: the graph objects are read again next time")
+                uses, seen = [], []
+                for k, (name, refs) in enumerate(ex.map(one, todo[i:i + step])):
+                    done += 1
+                    read_bytes += sizes[i + k]
+                    r = todo[i + k]
+                    seen.append((name, _sig(r[1], r[3]), 0 if refs is None else 1))
+                    if refs is None:
+                        unread += 1
+                        continue
+                    for stem, model in refs[0]:
+                        batch.append((stem, model, name))
+                    for _stem, comp in refs[1]:
+                        uses.append((name, comp))
+                if batch:
+                    out.executemany("INSERT INTO links VALUES (?, ?, ?)", batch)
+                    links += len(batch)
+                    batch = []
+                if uses:
+                    out.executemany("INSERT INTO uses VALUES (?, ?)", uses)
+                out.executemany("INSERT OR REPLACE INTO seen VALUES (?, ?, ?)", seen)
+                now = time.monotonic()
+                if now - last >= 0.1 or done == len(todo):
+                    last = now
+                    progress("Reading the game's graph objects and compound nodes (%s of %s%s)"
+                             % (format(done, ","), format(len(todo), ","),
+                                ", %s unchanged" % format(len(keep), ",") if keep else ""),
+                             0.98 * read_bytes / all_bytes)
+        progress("Saving what was found", 0.99)
+        out.execute("CREATE INDEX links_stem ON links (stem)")
+        out.execute("CREATE INDEX uses_compound ON uses (compound)")
+        out.executemany("INSERT INTO meta VALUES (?, ?)", [("version", str(LINKS_VERSION)), ("stamp", stamp),
+                                                           ("graphs", str(total - unread)), ("unread", str(unread))])
+        out.commit()
+        out.close()
+        os.replace(tmp, links_path())
+        progress("Done", 1.0)
+    except BaseException:
+        try:
+            out.close()
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    if todo and all_bytes > 1e6:
+        save_timing(links=(time.monotonic() - began) / all_bytes)
+    return {"graphs": total - unread, "links": links, "unread": unread, "reused": len(keep)}
+
+
+def names_with_ext(ext):
+    """Every game path of this kind (e.g. '.mbansheepatterndata'), as the list has it."""
+    if not os.path.isfile(index_path()):
+        return []
+    con = _db()
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
+            _write_names(con)
+        return [r[0] for r in con.execute("SELECT f.name FROM names n JOIN files f ON f.low = n.low WHERE n.ext = ?",
+                                          (ext.lower(),))]
+    finally:
+        con.close()
+
+
+def _links_query(sql, args):
+    if not os.path.isfile(links_path()):
+        return []
+    try:
+        con = sqlite3.connect(links_path(), timeout=5)
+        try:
+            return [r[0] for r in con.execute(sql, args)]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
+def graphs_drawing(stem):
+    """Game paths of the graph objects that name the model `stem` (file name without .mmb), as read
+    by build_links; [] when they haven't been read."""
+    return sorted({g for g in _links_query("SELECT graph FROM links WHERE stem = ?", (str(stem).lower(),))
+                   if g.lower().endswith(".mgraphobject")})
+
+
+def compounds_drawing(stem):
+    """Game paths of the compound nodes that name the model `stem` (as read by build_links)."""
+    return sorted({g for g in _links_query("SELECT graph FROM links WHERE stem = ?", (str(stem).lower(),))
+                   if g.lower().endswith(".mcompoundnode")})
+
+
+def users_of_compound(path):
+    """Game paths of the graph objects (and compound nodes) that use this compound node: the paths
+    sources write differ from the list's (case, a leading folder), so they are matched by the end."""
+    low = norm(path).lower()
+    tail = low.rsplit("/", 1)[-1]
+    rows = _links_query("SELECT graph || char(0) || compound FROM uses WHERE compound LIKE ?", ("%" + tail,))
+    out = set()
+    for r in rows:
+        g, c = r.split("\0", 1)
+        if low.endswith(c) or c.endswith(low) or c == tail:
+            out.add(g)
+    return sorted(out)
+
+
 def toc_id(toc_path):
     st = os.stat(toc_path)
     return "%d:%d" % (st.st_size, st.st_mtime_ns)
@@ -567,6 +913,8 @@ def state():
                     out["indexed"].append(p)
                 else:
                     out["stale"].append(p)
+            # (a pack the list has that the game no longer does: the list is out of date too)
+            out["stale"] += [p for p in have if p not in {q for q, _t in packs}] if packs else []
         except (sqlite3.Error, OSError):
             out["stale"] = [p for p, _t in packs]
     else:
@@ -596,50 +944,169 @@ def build_index(progress=None, cancel=None):
         raise PullError("The game's archives weren't found. Point 'Game folder' at the install "
                         "(the folder that has rogue/ in it).")
     os.makedirs(os.path.dirname(index_path()), exist_ok=True)
-    con = _db()
+    try:
+        con = _db()
+        con.execute("SELECT COUNT(*) FROM packs").fetchone()
+    except sqlite3.DatabaseError:              # (a damaged list - a crash, a full disk: started afresh)
+        try:
+            con.close()
+        except Exception:                      # noqa: BLE001
+            pass
+        os.remove(index_path())
+        _names["stamp"], _names["blobs"] = None, {}
+        con = _db()
+    con.execute("PRAGMA synchronous = OFF")      # (a list cut short is simply built again)
+    con.execute("PRAGMA cache_size = -200000")
     total = 0
 
     def check():
         if cancel is not None and cancel():
             raise Cancelled("Stopped. What was read so far is kept.")
+    redo = False
     try:
+        # packs that are gone (a DLC uninstalled): their files are no longer the game's
+        have = {p for p, _t in packs}
+        gone = [r[0] for r in con.execute("SELECT pack FROM packs") if r[0] not in have]
+        for p in gone:
+            con.execute("DELETE FROM files WHERE pack = ?", (p,))
+            con.execute("DELETE FROM packs WHERE pack = ?", (p,))
+            redo = True                        # (what it had replaced has to come back)
+        if gone:
+            con.commit()
+        # which packs will be read: from the first one that changed on (see below). The bar gives
+        # each its share by the size of its file table, and splits that share between decrypting,
+        # walking and saving by how long each took last time (or earlier in this run)
+        todo, r_ = [], redo
+        for pack, toc in packs:
+            row = con.execute("SELECT toc_id, version FROM packs WHERE pack = ?", (pack,)).fetchone()
+            if row == (toc_id(toc), INDEX_VERSION) and not r_:
+                continue
+            r_ = True
+            todo.append(pack)
+        tsize = {p: max(1, os.path.getsize(t)) for p, t in packs if p in todo}
+        rates = load_timing()                  # (seconds per byte of file table, per step)
+        ph = {"decrypt": rates.get("decrypt", 2.0e-7), "parse": rates.get("parse", 1.0e-7),
+              "save": rates.get("save", 1.0e-7)}
+        per_file_names = rates.get("names", 4.0e-6)
+        spent = {"decrypt": 0.0, "parse": 0.0, "save": 0.0}
+        read_bytes = [0]
+
+        # (the names sorted at the end are all the list's files: as many as now, or what the packs
+        # being read will hold - files per byte of file table, from last time, refined as packs are read)
+        have_files = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        fpb = [rates.get("files_per_byte", 0.04)]
+        est_files = [max(have_files, fpb[0] * sum(tsize.values()))]
+
+        shown = {"last": 0.0, "floor": 0.0, "base": 0.0}
+
+        def rebase(next_pack):
+            """After the estimate changes (a pack measured): carry on from where the bar is, the rest
+            of it spread over what is left by the new estimate - so it never goes back."""
+            shown["floor"] = shown["last"]
+            shown["base"] = _raw(next_pack, "decrypt", 0.0) if next_pack else _raw(None, None, 0.0)
+
+        def frac_at(pack, step, inner):
+            raw = _raw(pack, step, inner)
+            base, floor = shown["base"], shown["floor"]
+            f = floor + (1.0 - floor) * (raw - base) / (1.0 - base) if base < 1.0 else raw
+            f = min(0.999, max(shown["last"], f))
+            shown["last"] = f
+            return f
+
+        def _raw(pack, step, inner):
+            """The share of the whole job done by the current estimate: earlier packs, then this
+            pack's steps so far."""
+            per = sum(ph.values())
+            names_secs = per_file_names * est_files[0]
+            whole = sum(tsize.values()) * per + names_secs
+            before = sum(tsize[p] for p in todo[:todo.index(pack)]) * per if pack else sum(tsize.values()) * per
+            if pack:
+                order = ("decrypt", "parse", "save")
+                k = order.index(step)
+                before += tsize[pack] * (sum(ph[o] for o in order[:k]) + ph[step] * max(0.0, min(1.0, inner)))
+            else:
+                before += names_secs * inner
+            return min(0.999, before / whole) if whole else 0.0
         for k, (pack, toc) in enumerate(packs):
             check()
-            ident = toc_id(toc)
-            row = con.execute("SELECT toc_id, version FROM packs WHERE pack = ?", (pack,)).fetchone()
-            if row == (ident, INDEX_VERSION):
+            if pack not in todo:
                 continue
+            ident = toc_id(toc)
+            redo = True
             arc = sdf_archive.SdfArchive(toc, _NoOodle("no Oodle needed for the list"), cipher=cipher)
+            clock = {"decrypt": time.monotonic(), "parse": None}
 
-            def cb(text, lo, hi, k=k):
+            def cb(text, step, pack=pack):
                 def f(done, tot, _sample=None):
                     check()
+                    if step == "parse" and clock["parse"] is None:
+                        clock["parse"] = time.monotonic()
                     if progress:
-                        part = lo + (hi - lo) * (done / tot if tot else 0.0)
-                        progress(text, (k + part) / len(packs))
+                        progress(text, frac_at(pack, step, done / tot if tot else 0.0))
                 return f
-            arc.load(progress=cb("Reading the %s file table (1 of 2)" % pack, 0.0, 0.6),
-                     parse_progress=cb("Reading the %s file table (2 of 2)" % pack, 0.6, 0.9))
+            n = len(todo)
+            i = todo.index(pack) + 1
+            arc.load(progress=cb("Decrypting the %s file table (archive set %d of %d)" % (pack, i, n), "decrypt"),
+                     parse_progress=cb("Reading the %s file table (archive set %d of %d)" % (pack, i, n), "parse"))
+            t_loaded = time.monotonic()
+            if clock["parse"] is None:
+                clock["parse"] = t_loaded
             check()
             if progress:
-                progress("Saving the %s file list" % pack, (k + 0.9) / len(packs))
+                progress("Saving the %s file list" % pack, frac_at(pack, "save", 0.0))
             con.execute("DELETE FROM files WHERE pack = ?", (pack,))
-            rows = []
-            for a in arc.assets:
-                sl = [[s.decompressed_size, s.compressed_size, int(s.is_compressed), int(s.is_oodle),
-                       int(s.is_encrypted), s.offset, s.index, s.page_sizes] for s in a.data_slices]
-                rows.append((norm(a.name), a.name, pack, a.dds_index, json.dumps(sl, separators=(",", ":"))))
-            # (a DLC pack's file replaces the base game's of the same name: packs come base first)
-            con.executemany("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)", rows)
+            # (a DLC pack's file replaces the base game's of the same name: packs come base first.
+            # Saved a batch at a time, each asset let go of as it is saved: the game has about 4
+            # million files, and holding them all twice over is gigabytes)
+            assets, arc.assets = arc.assets, []
+            count, step = len(assets), 20000
+            assets.reverse()
+            done = 0
+            while assets:
+                check()
+                rows = []
+                for _ in range(min(step, len(assets))):
+                    a = assets.pop()
+                    sl = [[s.decompressed_size, s.compressed_size, int(s.is_compressed), int(s.is_oodle),
+                           int(s.is_encrypted), s.offset, s.index, s.page_sizes] for s in a.data_slices]
+                    rows.append((norm(a.name), a.name, pack, a.dds_index, json.dumps(sl, separators=(",", ":"))))
+                con.executemany("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)", rows)
+                done += len(rows)
+                if progress:
+                    progress("Saving the %s file list (%s of %s files)" % (pack, format(done, ","), format(count, ",")),
+                             frac_at(pack, "save", done / max(1, count)))
             con.execute("INSERT OR REPLACE INTO packs VALUES (?, ?, ?, ?, ?)",
                         (pack, toc, ident, INDEX_VERSION, sqlite3.Binary(bytes(arc.dds_block))))
             con.commit()
-            total += len(rows)
-        if total or not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
+            total += count
+            # (what this pack took: the rest of the run, and the next one, are measured by it)
+            t_saved = time.monotonic()
+            spent["decrypt"] += clock["parse"] - clock["decrypt"]
+            spent["parse"] += t_loaded - clock["parse"]
+            spent["save"] += t_saved - t_loaded
+            read_bytes[0] += tsize[pack]
+            for step_ in ph:
+                if spent[step_] > 0:
+                    ph[step_] = spent[step_] / read_bytes[0]
+            if read_bytes[0]:
+                fpb[0] = total / read_bytes[0]
+                est_files[0] = max(have_files, fpb[0] * sum(tsize.values()))
+            later = todo[todo.index(pack) + 1:]
+            rebase(later[0] if later else None)
+        if total or gone or not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
             if progress:
-                progress("Sorting the names for the search", 0.99)
+                progress("Sorting the names for the search (the last step)", frac_at(None, None, 0.0))
+            t_names = time.monotonic()
             _write_names(con)
+            if total:
+                nfiles = con.execute("SELECT COUNT(*) FROM names").fetchone()[0]
+                if nfiles:
+                    per_file_names = (time.monotonic() - t_names) / nfiles
+        if read_bytes[0] > 1e5:
+            save_timing(names=per_file_names, files_per_byte=fpb[0], **{k_: spent[k_] / read_bytes[0] for k_ in spent if spent[k_] > 0})
         n = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        if progress:
+            progress("Done", 1.0)
     finally:
         con.close()
     _archives.clear()
@@ -802,10 +1269,16 @@ def read(rel):
         raise PullError("%s couldn't be read from the game: %s" % (name, e)) from e
 
 
+_WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
+
+
 def safe_rel(name):
     """A game path as a path under a folder: no '..', no drive, no absolute."""
     parts = [p for p in str(name).replace("\\", "/").split("/") if p and p not in (".", "..")]
     parts = [re.sub(r'[<>:"|?*\x00-\x1f]', "_", p) for p in parts]
+    # (what Windows won't make: a name ending in a dot or space, a device name)
+    parts = [(p.rstrip(". ") or "_") for p in parts]
+    parts = [("_" + p) if p.split(".")[0].upper() in _WIN_DEVICES else p for p in parts]
     return os.path.join(*parts) if parts else ""
 
 

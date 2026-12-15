@@ -4280,9 +4280,24 @@ class GraphDoc:
         return cb[1]
 
     def _index(self):
-        """id -> position in nodesById (top level)."""
+        """id -> position in nodesById (top level). Kept between calls: every lookup used to read the
+        whole list again, so drawing a big graph's panel took the square of its size. It is made
+        again when the list is another one, its length changed, or a node was added or removed
+        here (_gen); node() also checks the id it finds."""
+        L = self._nodes_list()
+        c = self.__dict__.get("_ix")
+        if c is not None and c[0] is L and c[1] == len(L) and c[2] == self.__dict__.get("_gen", 0):
+            return c[3]
+        out = self._index_build(L)
+        self._ix = (L, len(L), self.__dict__.get("_gen", 0), out)
+        return out
+
+    def _touch(self):
+        self._gen = self.__dict__.get("_gen", 0) + 1
+
+    def _index_build(self, L):
         out = {}; prev = -1
-        for i, (k, v) in enumerate(self._nodes_list()):
+        for i, (k, v) in enumerate(L):
             if k is None: n = prev + 1
             elif k[0] == "br" and _SJ_INT.match(k[1]): n = int(k[1])
             else: continue
@@ -4319,7 +4334,15 @@ class GraphDoc:
 
     def node(self, nid):
         i = self._index().get(nid)
-        return None if i is None else _bg_fields(self._nodes_list()[i][1])
+        if i is None:
+            return None
+        L = self._nodes_list()
+        k = L[i][0] if i < len(L) else ("?", "")
+        if k is not None and k != ("br", str(nid)):   # (changed in a way the cache didn't see: read again)
+            self._touch(); i = self._index().get(nid)
+            if i is None:
+                return None
+        return _bg_fields(L[i][1])
 
     def type(self, nid):
         n = self.node(nid); return _bk_type(n) if n else None
@@ -4376,6 +4399,7 @@ class GraphDoc:
             items.append((("k", f), self.val(v, kinds.get(f))))
         items.sort(key=lambda kv: kv[0][1])
         self._nodes_list().append((("br", str(nid)), ("S", items)))
+        self._touch()
         return nid
 
     def add_constant(self, value_type, value):
@@ -4413,6 +4437,7 @@ class GraphDoc:
         if i + 1 < len(L) and L[i + 1][0] is None:          # keep the next implicit id where it was
             L[i + 1] = (("br", str(nid + 1)), L[i + 1][1])
         del L[i]
+        self._touch()
         removed = [nid]
         if orphans:
             for a in feeders:
@@ -4425,12 +4450,12 @@ class GraphDoc:
         import copy
         L = self._nodes_list(); idx = self._index()
         m = {}
-        nn = self.new_id(); L.append((("br", str(nn)), copy.deepcopy(L[idx[nid]][1]))); m[nid] = nn
+        nn = self.new_id(); L.append((("br", str(nn)), copy.deepcopy(L[idx[nid]][1]))); m[nid] = nn; self._touch()
         for a, sp, dp in self.inputs(nid):
             src = a
             if constants and self.type(a) == "native:Constant":
                 if a not in m:
-                    na = self.new_id(); L.append((("br", str(na)), copy.deepcopy(L[self._index()[a]][1]))); m[a] = na
+                    na = self.new_id(); L.append((("br", str(na)), copy.deepcopy(L[self._index()[a]][1]))); m[a] = na; self._touch()
                 src = m[a]
             self.connect(src, sp, nn, dp)
         if outputs:

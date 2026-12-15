@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import re
 import struct
 import threading
@@ -72,7 +73,11 @@ class SdfError(ValueError):
     """The archive (or a file in it) can't be read as it should."""
 
 
-@dataclass
+# (the game has about 4 million files: without a __dict__ each, the list takes far less memory)
+_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(**_SLOTS)
 class DataSlice:
     decompressed_size: int
     compressed_size: int
@@ -84,7 +89,7 @@ class DataSlice:
     page_sizes: Optional[List[int]] = None   # stored size of each 64 KiB page (0 = 65536)
 
 
-@dataclass
+@dataclass(**_SLOTS)
 class Asset:
     name: str
     hash: int

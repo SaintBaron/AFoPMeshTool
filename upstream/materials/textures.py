@@ -61,7 +61,7 @@ def texture_to_dds(data, asset):
         raise ValueError("texture has neither STF nor DDS magic")
     descriptor, entries = _mip_entries(data)
     dxgi = _STF_DXGI.get(descriptor & 0xFF)
-    width = (descriptor >> 10) & 0x7FFF
+    width = (descriptor >> 10) & 0x3FFF
     height = (descriptor >> 25) & 0x7FFF
     if dxgi is None or not (0 < width <= 16384 and 0 < height <= 16384):
         raise ValueError("unsupported STF texture descriptor")
@@ -117,6 +117,13 @@ def _load_image(path, logical_path, non_color=False, alpha_mode=None):
         if alpha_mode is None and image.get("afop_alpha_mode_override", ""):
             image = bpy.data.images.load(path, check_existing=False)
     image["afop_asset_path"] = logical_path
+    if alpha_mode is None:
+        try:   # (a BC1 game texture is opaque: its see-through texels are black colour, not holes)
+            from ...extras_ui import dds_is_opaque
+            if dds_is_opaque(path):
+                image.alpha_mode = "NONE"
+        except Exception:  # noqa: BLE001
+            pass
     if alpha_mode is not None:
         image["afop_alpha_mode_override"] = alpha_mode
         try:

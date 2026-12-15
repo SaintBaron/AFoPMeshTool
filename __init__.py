@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 1, 112),
+    "version": (0, 2, 1),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -6911,13 +6911,20 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
     filename_ext = ".mmb"
     filter_glob: bpy.props.StringProperty(default="*.mmb", options={'HIDDEN'})
     materials: bpy.props.BoolProperty(
-        name="Build materials and textures", default=False,
-        description="After importing, build Blender materials from the model's linked graph object and "
-                    "the game's loose texture files around it (link the graph in the Graph Objects panel; "
-                    "graphs linked to this model before are remembered)")
+        name="Load materials and textures", default=True,
+        description="After importing, find the model's graph object - the linked one, the loose game files "
+                    "near the model, the game itself when 'From the game' is set up - and build its "
+                    "materials, with their textures")
+
+    link_graph: bpy.props.BoolProperty(
+        name="Load its graph object", default=True,
+        description="After importing, find the model's graph object and load it in the Graph Objects "
+                    "section, ready for Update (when no graph is loaded for this model already). Nothing "
+                    "is written until you press Update or export")
 
     def draw(self, context):
         self.layout.prop(self, "materials")
+        self.layout.prop(self, "link_graph")
 
     def execute(self, context):
         # LOD0 of every mesh comes in (a removed mesh as an empty object); the other LODs are the
@@ -6932,15 +6939,23 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
         from . import scene_sync
         n = scene_sync.import_missing_lod0(context)
         msg = f"{asset.name}: {n} mesh(es) brought into the scene" if n else f"{asset.name}: every mesh is already in the scene"
+        if self.link_graph:
+            try:
+                from . import graph_ui
+                _gl = graph_ui.auto_link(context, self.filepath)
+                if _gl:
+                    msg += " | " + " | ".join(_gl)
+            except Exception as e:
+                print(f"[AFoPMT] graph object not loaded: {e}")
         if self.materials:
             try:
                 from . import extras_ui
-                g = extras_ui._linked_graph(context)
-                if not g:
-                    msg += " | no graph object linked: link one in the Graph Objects panel, then use Materials > Build"
-                else:
-                    msg += " | " + " | ".join(extras_ui.import_materials(context, g)[1])
+                _n, _lines = extras_ui.auto_materials(context, self.filepath)
+                msg += " | " + " | ".join(_lines)
+                print("[AFoPMT] " + " | ".join(_lines))
             except Exception as e:
+                import traceback
+                traceback.print_exc()
                 msg += f" | materials not built: {e}"
         self.report({'INFO'}, msg[:400])
         return {'FINISHED'}

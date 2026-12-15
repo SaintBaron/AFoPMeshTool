@@ -417,6 +417,8 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
         material["afop_material_source"] = source_path
         if binding.get("shader"):
             material["afop_shader"] = binding["shader"]
+        # (the colour texture the source binds, whether or not its file is on disk)
+        material["afop_diffuse_named"] = str(binding.get("d") or "")
         if source_path.casefold().endswith(".mgraphobject"):
             material["afop_mgraphobject"] = source_path
         elif source_path.casefold().endswith(".mcompoundnode"):
