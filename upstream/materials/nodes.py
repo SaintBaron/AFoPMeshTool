@@ -174,6 +174,13 @@ def _separate_node(nodes, links, color_socket, label, x, y):
     return separate
 
 
+def color_output(node):
+    """A node's colour output: a Mix node's (colour mode) is its third 'Result'; others name it 'Color'."""
+    if node.bl_idname == "ShaderNodeMix":
+        return node.outputs[2]
+    return node.outputs["Color"]
+
+
 def _packed_detail_layer(
     nodes, links, base_color, base_x, detail_node, detail_x, mask_socket,
     strength, label, x, y,
@@ -186,7 +193,7 @@ def _packed_detail_layer(
     group.inputs["Strength"].default_value = max(0.0, float(strength))
     links.new(base_color, group.inputs["Base Color"])
     links.new(base_x, group.inputs["Base Alpha"])
-    links.new(detail_node.outputs["Color"], group.inputs["Detail Color"])
+    links.new(color_output(detail_node), group.inputs["Detail Color"])
     links.new(detail_x, group.inputs["Detail Alpha"])
     links.new(mask_socket, group.inputs["Mask"])
     return group
@@ -351,13 +358,14 @@ def _packed_detail_normal_group():
         packed_center, packed_center, 1.0, 1.0
     )
     flat.location = (260, -570)
-    weighted = tree.nodes.new("ShaderNodeMixRGB")
+    weighted = tree.nodes.new("ShaderNodeMix")
+    weighted.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
     weighted.blend_type = "MIX"
     weighted.label = "Apply authored detail strength"
     weighted.location = (470, -520)
     tree.links.new(clamp_high.outputs[0], weighted.inputs[0])
-    tree.links.new(flat.outputs[0], weighted.inputs[1])
-    tree.links.new(detail, weighted.inputs[2])
+    tree.links.new(flat.outputs[0], weighted.inputs[6])
+    tree.links.new(detail, weighted.inputs[7])
 
     def vector_node(operation, label, x, y):
         node = tree.nodes.new("ShaderNodeVectorMath")
@@ -382,7 +390,7 @@ def _packed_detail_normal_group():
     u_mul.inputs[1].default_value = (-2.0, -2.0, 2.0)
     u_add = vector_node("ADD", "RNM detail offset", 1020, -280)
     u_add.inputs[1].default_value = (signed_offset, signed_offset, -1.0)
-    tree.links.new(weighted.outputs[0], u_mul.inputs[0])
+    tree.links.new(weighted.outputs[2], u_mul.inputs[0])
     tree.links.new(u_mul.outputs["Vector"], u_add.inputs[0])
 
     dot = vector_node("DOT_PRODUCT", "RNM dot", 1190, 180)
@@ -508,7 +516,7 @@ def _wildlife_bio_nodes(nodes, links, mask_node, normal_alpha, shader, palette):
     """Build a static nighttime preview of PX_Wildlife_Skin bioluminescence."""
     if not isinstance(palette, (list, tuple)) or len(palette) != 6:
         return False
-    emission_input = shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+    emission_input = shader.inputs.get("Emission Color")
     if emission_input is None:
         return False
 
@@ -530,15 +538,16 @@ def _wildlife_bio_nodes(nodes, links, mask_node, normal_alpha, shader, palette):
 
     bio_output = ramp.outputs["Color"]
     if normal_alpha is not None:
-        multiply = nodes.new("ShaderNodeMixRGB")
+        multiply = nodes.new("ShaderNodeMix")
+        multiply.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
         multiply.blend_type = "MULTIPLY"
         multiply.inputs[0].default_value = 1.0
         multiply.label = "Apply wildlife bio/AO mask"
         multiply.name = multiply.label
         multiply.location = (1320, -430)
-        links.new(bio_output, multiply.inputs[1])
-        links.new(normal_alpha, multiply.inputs[2])
-        bio_output = multiply.outputs["Color"]
+        links.new(bio_output, multiply.inputs[6])
+        links.new(normal_alpha, multiply.inputs[7])
+        bio_output = multiply.outputs[2]
     links.new(bio_output, emission_input)
     strength_input = shader.inputs.get("Emission Strength")
     if strength_input is not None:
@@ -552,7 +561,7 @@ def _medusa_bio_nodes(
     """Build the M-map component of the Medusa bioluminescence shader."""
     if not isinstance(palette, (list, tuple)) or len(palette) != 5:
         return False
-    emission_input = shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+    emission_input = shader.inputs.get("Emission Color")
     if emission_input is None:
         return False
 
@@ -588,10 +597,4 @@ def _medusa_bio_nodes(
 
 
 def _enable_alpha_blending(material):
-    try:
-        material.surface_render_method = "DITHERED"
-    except (AttributeError, TypeError, ValueError):
-        try:
-            material.blend_method = "HASHED"
-        except (AttributeError, TypeError, ValueError):
-            pass
+    material.surface_render_method = "DITHERED"   # (what 'hashed' blending was before 4.2)

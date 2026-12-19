@@ -7,7 +7,6 @@ The header stands in for upstream's module layout: the loaded model, the model r
 settings come from this add-on.
 """
 import io
-import operator
 import os
 from struct import pack, unpack
 

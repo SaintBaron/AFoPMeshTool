@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import struct
 
 import bpy
@@ -99,11 +100,21 @@ def texture_to_dds(data, asset):
 def _load_image(path, logical_path, non_color=False, alpha_mode=None):
     """Load one game texture, isolating material-specific alpha handling."""
     alpha_override = alpha_mode or ""
+    def usable(image):
+        # (an image from an earlier import is reused only while it can still show: packed, or its
+        # file still there - not one whose file was moved or cleaned away since)
+        if image.packed_file is not None:
+            return True
+        try:
+            return os.path.isfile(bpy.path.abspath(image.filepath))
+        except Exception:  # noqa: BLE001
+            return False
     existing = next(
         (
             image for image in bpy.data.images
             if image.get("afop_asset_path") == logical_path
             and image.get("afop_alpha_mode_override", "") == alpha_override
+            and usable(image)
         ),
         None,
     )

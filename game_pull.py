@@ -8,7 +8,7 @@ How it is put together - and what is NOT in this add-on:
     functions are loaded from there at run time. Without that folder nothing here can read the
     game.
   * Oodle (the game's compressor) is decoded by pp_ooz: a small open-source library (MIT, the
-    `oozextract` crate behind a C function; source in native/pp_ooz), bundled for Linux, Windows
+    `oozextract` crate behind a C function; licences in native/LICENSE.txt), bundled for Linux, Windows
     and macOS (native/<system>/). No oo2core DLL is ever loaded - not the game's, not the
     extractor's.
 
@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sqlite3
+import struct
 import sys
 import threading
 import time
@@ -37,7 +38,7 @@ from . import sdf_archive
 PACK_TOC = ("sdf", "pc", "data", "sdf.sdftoc")
 BASE_PACK = "rogue"                    # the base game's archive set; DLC packs are dlc1, dlc2...
 REQUIRED_READER_FILES = ("sdf_reader.py", "sdf_toc.py")   # (what makes a folder an extractor)
-INDEX_VERSION = 1
+INDEX_VERSION = 2                              # (2: every pack's files kept, winners worked out from them)
 PP_OOZ_ABI = 1
 
 
@@ -355,15 +356,14 @@ def native_dir_name():
 
 def pp_ooz_candidates():
     """Where pp_ooz can be: the file or folder the user pointed at, the add-on's own native/<system>
-    folder (it ships Linux, Windows and macOS builds), then a local `cargo build --release` of
-    native/pp_ooz."""
+    folder (it ships Linux, Windows and macOS builds)."""
     here = os.path.dirname(os.path.abspath(__file__))
     out = []
     user = SETTINGS.get("oodle") or ""
     if user and os.path.isfile(user):
         out.append(user)
     roots = [user if os.path.isdir(user) else "", os.path.join(here, "native", native_dir_name()),
-             os.path.join(here, "native"), os.path.join(here, "native", "pp_ooz", "target", "release")]
+             os.path.join(here, "native")]
     for r in roots:
         for n in _pp_ooz_names():
             c = os.path.join(r, n) if r else ""
@@ -384,7 +384,7 @@ class PpOoz:
         if not cands:
             raise PullError(
                 "No Oodle decoder for this system (%s). The add-on ships pp_ooz for Linux, Windows "
-                "and macOS; for anything else build native/pp_ooz with cargo, or point 'Oodle "
+                "and macOS; for anything else, point 'Oodle "
                 "decoder' at a folder that has %s." % (native_dir_name(), _pp_ooz_names()[0]))
         errs = []
         for c in cands:
@@ -501,7 +501,7 @@ def load_cipher(folder):
                                     "(sdf_reader.%s is missing)." % attr)
         except PullError:
             raise
-        except Exception as e:              # noqa: BLE001
+        except Exception as e:
             raise PullError("The extractor's archive reader didn't load: %s" % e) from e
         finally:
             sys.path[:] = saved_path
@@ -530,10 +530,31 @@ def index_path():
 # every graph object of the game is read once, in the background, and the models each one names are
 # kept in a small file of their own - beside the file list, never inside it, so pulling files goes
 # on while it is read. It belongs to one file list: a new list (the game updated) means reading again.
-LINKS_VERSION = 2
+LINKS_VERSION = 4                              # (3: animations' skeletons too; 4: and their frame counts)
 _MMB_REF = re.compile(rb"[A-Za-z0-9_\-\[\]\(\) ./\\]{1,240}?\.mmb(?![A-Za-z0-9_])", re.I)
 _COMPOUND_REF = re.compile(rb"[A-Za-z0-9_\-\[\]\(\) ./\\]{1,240}?\.mcompoundnode(?![A-Za-z0-9_])", re.I)
 SOURCE_EXTS = (".mgraphobject", ".mcompoundnode")   # (what can dress a model: graph objects and compound nodes)
+ANIM_EXT = ".anim"                                  # (and the animations: which skeleton each one is for)
+PATTERN_EXT = ".mbansheepatterndata"                # (the banshee patterns: kept whole, they're small)
+
+
+def anim_frames(data):
+    """The frame count a clip's header gives (the u32 at offset 16 in every layout), or 0."""
+    try:
+        n = struct.unpack_from("<I", data, 16)[0]
+    except struct.error:
+        return 0
+    return n if 0 < n < 10000000 else 0
+
+
+def anim_bones(data):
+    """The bone names an .anim holds (its skeleton), read the way the add-on's codec does. [] when
+    it can't be read."""
+    try:
+        from .upstream.formats import snowdrop_anim
+        return snowdrop_anim.clip_names(data)
+    except Exception:                          # noqa: BLE001
+        return []
 
 
 def links_path():
@@ -660,19 +681,24 @@ def _workers():
     return max(2, min(8, (os.cpu_count() or 4)))
 
 
-def _sig(pack, slices):
-    """What says a file is unchanged since it was last read: where it is, and its sizes."""
-    return pack + "|" + slices
+def _sig(pack, slices, ident=""):
+    """What says a file is unchanged since it was last read: where it is, its sizes, and which
+    version of its archive set's file table it came from (a game update can write a file anew in
+    the same place at the same size)."""
+    return pack + "|" + ident + "|" + slices
 
 
-def build_links(progress=None, cancel=None, workers=None):
+def build_links(progress=None, cancel=None, workers=None, publish_ok=None):
     """Reads every graph object and compound node of the game and notes the models (and compound
     nodes) each one names. Files that haven't changed since the last read (same place in the same
     archive, same sizes) aren't read again: their finds are carried over. Read in the order they lie
     on disk, on a few threads. Written to a new file that replaces the old one at the end, so a stop
     or a crash leaves the old one whole. progress(text, fraction): the fraction counts bytes read.
+    publish_ok() -> False at the end (the add-on was turned off, a newer run started): nothing is
+    published. Nor when the file list changed while it was read.
     -> {"graphs", "links", "unread", "reused"}."""
     import concurrent.futures
+    import tempfile
     progress = progress or (lambda text, frac: None)
     workers = workers or _workers()
     stamp = _list_stamp()
@@ -683,28 +709,36 @@ def build_links(progress=None, cancel=None, workers=None):
         if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
             _write_names(con)
         rows = []
-        for ext in SOURCE_EXTS:
-            rows += con.execute("SELECT f.name, f.pack, f.dds_index, f.slices FROM names n JOIN files f ON f.low = n.low "
-                                "WHERE n.ext = ?", (ext,)).fetchall()
+        idents = dict(con.execute("SELECT pack, toc_id FROM packs"))
+        for ext in SOURCE_EXTS + (ANIM_EXT,):
+            rows += con.execute("SELECT e.name, e.pack, e.dds_index, e.slices FROM names n JOIN files f ON f.low = n.low "
+                                "JOIN entries e ON e.low = f.low AND e.pack = f.pack WHERE n.ext = ?", (ext,)).fetchall()
     finally:
         con.close()
     total = len(rows)
     # what the last read found, for the files that haven't changed
     old = {}
+    old_has_anims = True
     old_path = links_path()
     if os.path.isfile(old_path):
         try:
             oc = sqlite3.connect(old_path, timeout=5)
             try:
                 if (oc.execute("SELECT 1 FROM sqlite_master WHERE name = 'seen'").fetchone()
-                        and dict(oc.execute("SELECT key, value FROM meta").fetchall()).get("version") == str(LINKS_VERSION)):
+                        and dict(oc.execute("SELECT key, value FROM meta").fetchall()).get("version") in ("2", "3", str(LINKS_VERSION))):
+                    # (a version 2 or 3 read has the same graph rows: its graphs are reused; its
+                    # animations are read again when it has no frame counts for them)
                     old = dict(oc.execute("SELECT name, sig FROM seen WHERE ok = 1"))
+                    cols = [r[1] for r in oc.execute("PRAGMA table_info(anims)")]
+                    if "frames" not in cols:
+                        old = {k: v for k, v in old.items() if not k.lower().endswith(ANIM_EXT)}
+                        old_has_anims = False
             finally:
                 oc.close()
         except sqlite3.Error:
             old = {}
-    keep = [r for r in rows if old.get(r[0]) == _sig(r[1], r[3])]
-    todo = [r for r in rows if old.get(r[0]) != _sig(r[1], r[3])]
+    keep = [r for r in rows if old.get(r[0]) == _sig(r[1], r[3], idents.get(r[1], ""))]
+    todo = [r for r in rows if old.get(r[0]) != _sig(r[1], r[3], idents.get(r[1], ""))]
 
     def place(r):                              # (archive, data file, offset: the order on disk)
         try:
@@ -721,15 +755,37 @@ def build_links(progress=None, cancel=None, workers=None):
     todo.sort(key=place)
     sizes = [size(r) for r in todo]
     all_bytes = float(sum(sizes)) or 1.0
-    tmp = links_path() + ".new"
-    if os.path.exists(tmp):
-        os.remove(tmp)
+    try:                                       # (the one name every run used to share)
+        os.remove(links_path() + ".new")
+    except OSError:
+        pass
+    d = os.path.dirname(links_path())          # (and what a run that was ended outright left behind)
+    try:
+        for f in os.listdir(d):
+            fp = os.path.join(d, f)
+            if f.startswith(".afop_links-") and f.endswith(".new") and time.time() - os.path.getmtime(fp) > 6 * 3600:
+                os.remove(fp)
+    except OSError:
+        pass
+    fd, tmp = tempfile.mkstemp(prefix=".afop_links-", suffix=".new", dir=os.path.dirname(links_path()))
+    os.close(fd)
     out = sqlite3.connect(tmp)
     out.execute("PRAGMA synchronous=OFF")
     out.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     out.execute("CREATE TABLE links (stem TEXT, model TEXT, graph TEXT)")         # (graph: or compound node)
     out.execute("CREATE TABLE uses (graph TEXT, compound TEXT)")               # (which compounds a source uses)
     out.execute("CREATE TABLE seen (name TEXT PRIMARY KEY, sig TEXT, ok INTEGER)")   # (what was read, from where)
+    out.execute("CREATE TABLE rigs (id INTEGER PRIMARY KEY, names TEXT UNIQUE)")   # (a skeleton: bone names, one per line)
+    out.execute("CREATE TABLE anims (name TEXT PRIMARY KEY, rig INTEGER, frames INTEGER)")   # (an animation, its skeleton, its length)
+    rig_ids = {}
+
+    def rig_id(names):
+        key = "\n".join(names)
+        rid = rig_ids.get(key)
+        if rid is None:
+            rid = rig_ids[key] = len(rig_ids) + 1
+            out.execute("INSERT INTO rigs VALUES (?, ?)", (rid, key))
+        return rid
 
     def one(row):
         name, pack, dds_index, slices = row
@@ -741,11 +797,16 @@ def build_links(progress=None, cancel=None, workers=None):
                         page_sizes=x[7]) for x in sl])
         try:
             data = _archive(pack).extract(asset)
+            if name.lower().endswith(ANIM_EXT):
+                bones = anim_bones(data)
+                return name, ("anim", bones, anim_frames(data)) if bones else None
             low = data.lower()
             return name, (model_refs(data, low), compound_refs(data, low))
         except Exception:                      # noqa: BLE001 (one unreadable graph doesn't stop the rest)
             return name, None
     done, links, unread, batch = 0, 0, 0, []
+    n_anim_rows = sum(1 for r in rows if r[0].lower().endswith(ANIM_EXT))
+    anim_unread = [0]
     began = time.monotonic()
     try:
         # carried over: copied straight from the last read
@@ -755,7 +816,10 @@ def build_links(progress=None, cancel=None, workers=None):
             out.executemany("INSERT INTO temp.keep VALUES (?)", [(r[0],) for r in keep])
             out.execute("INSERT INTO links SELECT l.stem, l.model, l.graph FROM old.links l JOIN temp.keep k ON k.name = l.graph")
             out.execute("INSERT INTO uses SELECT u.graph, u.compound FROM old.uses u JOIN temp.keep k ON k.name = u.graph")
-            out.executemany("INSERT INTO seen VALUES (?, ?, 1)", [(r[0], _sig(r[1], r[3])) for r in keep])
+            for aname, rnames, fr in (out.execute("SELECT a.name, r.names, a.frames FROM old.anims a JOIN old.rigs r ON r.id = a.rig "
+                                                  "JOIN temp.keep k ON k.name = a.name").fetchall() if old_has_anims else []):
+                out.execute("INSERT OR REPLACE INTO anims VALUES (?, ?, ?)", (aname, rig_id(rnames.split("\n")), fr))
+            out.executemany("INSERT INTO seen VALUES (?, ?, 1)", [(r[0], _sig(r[1], r[3], idents.get(r[1], ""))) for r in keep])
             out.commit()
             out.execute("DETACH DATABASE old")
             links = out.execute("SELECT COUNT(*) FROM links").fetchone()[0]
@@ -772,9 +836,15 @@ def build_links(progress=None, cancel=None, workers=None):
                     done += 1
                     read_bytes += sizes[i + k]
                     r = todo[i + k]
-                    seen.append((name, _sig(r[1], r[3]), 0 if refs is None else 1))
+                    seen.append((name, _sig(r[1], r[3], idents.get(r[1], "")), 0 if refs is None else 1))
                     if refs is None:
-                        unread += 1
+                        if name.lower().endswith(ANIM_EXT):
+                            anim_unread[0] += 1
+                        else:
+                            unread += 1
+                        continue
+                    if refs[0] == "anim":
+                        out.execute("INSERT OR REPLACE INTO anims VALUES (?, ?, ?)", (name, rig_id(refs[1]), refs[2]))
                         continue
                     for stem, model in refs[0]:
                         batch.append((stem, model, name))
@@ -790,29 +860,158 @@ def build_links(progress=None, cancel=None, workers=None):
                 now = time.monotonic()
                 if now - last >= 0.1 or done == len(todo):
                     last = now
-                    progress("Reading the game's graph objects and compound nodes (%s of %s%s)"
+                    progress("Reading the game's graph objects, compound nodes and animations (%s of %s%s)"
                              % (format(done, ","), format(len(todo), ","),
                                 ", %s unchanged" % format(len(keep), ",") if keep else ""),
                              0.98 * read_bytes / all_bytes)
+        # the banshee patterns (small text files): kept here so an import never has to read them
+        progress("Reading the banshee patterns", 0.985)
+        store_patterns(out, cancel)
         progress("Saving what was found", 0.99)
         out.execute("CREATE INDEX links_stem ON links (stem)")
         out.execute("CREATE INDEX uses_compound ON uses (compound)")
+        n_anims = out.execute("SELECT COUNT(*) FROM anims").fetchone()[0]
         out.executemany("INSERT INTO meta VALUES (?, ?)", [("version", str(LINKS_VERSION)), ("stamp", stamp),
-                                                           ("graphs", str(total - unread)), ("unread", str(unread))])
+                                                           ("graphs", str(total - n_anim_rows - unread)), ("unread", str(unread)),
+                                                           ("anims", str(n_anims))])
         out.commit()
         out.close()
+        if cancel and cancel():
+            raise Cancelled("Stopped: the graph objects are read again next time")
+        if publish_ok is not None and not publish_ok():
+            raise Cancelled("A newer run took over: this one's finds weren't kept")
+        if _list_stamp() != stamp:
+            raise PullError("The file list changed while the graph objects were read: read them again")
         os.replace(tmp, links_path())
         progress("Done", 1.0)
     except BaseException:
         try:
             out.close()
+        except Exception:                      # noqa: BLE001
+            pass
+        try:
             os.remove(tmp)
         except OSError:
             pass
         raise
     if todo and all_bytes > 1e6:
         save_timing(links=(time.monotonic() - began) / all_bytes)
-    return {"graphs": total - unread, "links": links, "unread": unread, "reused": len(keep)}
+    return {"graphs": total - n_anim_rows - unread, "links": links, "unread": unread, "reused": len(keep),
+            "anims": n_anims, "anims_unread": anim_unread[0]}
+
+
+# ---- running a build in a process of its own ----------------------------------------------------------
+CHILD = [True]              # (False: builds run in this process, on the calling thread)
+WORKER = [None]             # (the worker script: index_worker.py beside this file unless set - tests)
+_procs = {}                 # (job -> the process running it, for stop_job)
+
+
+def run_job(job, progress=None, cancel=None, publish_ok=None):
+    """build_index ("index") or build_links ("links") in a process of its own (index_worker.py,
+    with the same Python), so the work doesn't compete with Blender for its interpreter: the window
+    stays responsive, and stopping it is immediate. The same results and errors as calling them
+    here; runs here instead when no process can be started. cancel() is polled; publish_ok() is
+    asked before the graph links replace the old ones."""
+    import subprocess
+    progress = progress or (lambda text, frac: None)
+    worker = WORKER[0] or os.path.join(os.path.dirname(os.path.abspath(__file__)), "index_worker.py")
+    exe = sys.executable
+    if not CHILD[0] or not exe or not os.path.isfile(exe) or not os.path.isfile(worker):
+        return _run_here(job, progress, cancel, publish_ok)
+    try:
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen([exe, worker], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, encoding="utf-8", bufsize=1, **kw)
+    except OSError:
+        return _run_here(job, progress, cancel, publish_ok)
+    _procs[job] = proc
+    err_lines = []
+    threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True).start()
+    result = [None]
+
+    def tell(line):
+        try:
+            proc.stdin.write(line + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+    try:
+        tell(json.dumps({"job": job, "settings": dict(SETTINGS), "index_dir": INDEX_DIR[0]}))
+        stopped = [False]
+
+        def watch():                           # (cancel() polled while the child works)
+            while proc.poll() is None:
+                if cancel is not None and not stopped[0] and cancel():
+                    stopped[0] = True
+                    tell("stop")
+                time.sleep(0.05)
+        threading.Thread(target=watch, daemon=True).start()
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "p" in msg:
+                progress(msg["p"], msg.get("f", 0.0))
+            elif msg.get("ask") == "publish":
+                ok = (publish_ok() if publish_ok is not None else True) and not (cancel and cancel())
+                tell("yes" if ok else "no")
+            elif "done" in msg:
+                result[0] = msg["done"]
+            elif "error" in msg:
+                kind = msg.get("kind")
+                if kind == "Cancelled":
+                    raise Cancelled(msg["error"])
+                if kind == "PullError":
+                    raise PullError(msg["error"])
+                if msg.get("trace"):
+                    sys.stderr.write(msg["trace"])
+                raise PullError(msg["error"])
+        proc.wait()
+        if result[0] is None:
+            if cancel is not None and cancel():
+                raise Cancelled("Stopped. What was read so far is kept.")
+            raise PullError("The %s build stopped unexpectedly%s" % (
+                "file list" if job == "index" else "graph object",
+                (": " + "".join(err_lines)[-300:].strip()) if err_lines else ""))
+        return result[0]
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:                      # noqa: BLE001
+            pass
+        if proc.poll() is None:
+            try:
+                proc.wait(5)
+            except Exception:                  # noqa: BLE001
+                proc.kill()
+        _procs.pop(job, None)
+
+
+def _run_here(job, progress, cancel, publish_ok):
+    if job == "index":
+        return build_index(progress, cancel=cancel)
+    return build_links(progress, cancel=cancel, publish_ok=publish_ok)
+
+
+def stop_job(job, wait=0.0):
+    """Ends a build's process outright (turning the add-on off): what it saved so far stays
+    consistent - each archive set is saved whole, and the graph links only ever replace the old
+    ones complete."""
+    proc = _procs.get(job)
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.stdin.write("stop\n")
+        proc.stdin.flush()
+    except (OSError, ValueError):
+        pass
+    try:
+        proc.wait(wait)
+    except Exception:                          # noqa: BLE001
+        proc.kill()
 
 
 def names_with_ext(ext):
@@ -842,6 +1041,103 @@ def _links_query(sql, args):
         return []
 
 
+_rigs_cache = {}
+
+
+def anims_for_skeleton(bones, min_share=0.5):
+    """The game's animations for a skeleton (as read by build_links): [(game path, shared bones,
+    the clip's bones, frames, rig id)], best first. A clip is for it when at least half its bones are this
+    skeleton's, and they are a fair part of the skeleton (a one-bone camera clip that happens to
+    name 'Marker' isn't). [] when the animations haven't been read."""
+    p = links_path()
+    if not os.path.isfile(p):
+        return []
+    try:
+        st = os.stat(p)
+        stamp = (p, st.st_mtime_ns, st.st_size)
+        hit = _rigs_cache.get("rigs")
+        if not hit or hit[0] != stamp:
+            con = sqlite3.connect(p, timeout=5)
+            try:
+                if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'anims'").fetchone():
+                    return []
+                rigs = {rid: frozenset(n.split("\n")) for rid, n in con.execute("SELECT id, names FROM rigs")}
+                by_rig = {}
+                cols = [r[1] for r in con.execute("PRAGMA table_info(anims)")]
+                q = "SELECT name, rig, frames FROM anims" if "frames" in cols else "SELECT name, rig, 0 FROM anims"
+                for name, rid, fr in con.execute(q):
+                    by_rig.setdefault(rid, []).append((name, fr or 0))
+            finally:
+                con.close()
+            hit = _rigs_cache["rigs"] = (stamp, rigs, by_rig)
+    except sqlite3.Error:
+        return []
+    _key, rigs, by_rig = hit
+    want = set(bones)
+    need = max(3, int(0.25 * len(want) + 0.999))
+    out = []
+    for rid, names in rigs.items():
+        shared = len(names & want)
+        if shared >= need and shared >= min_share * len(names):
+            for n, fr in by_rig.get(rid, []):
+                out.append((n, shared, len(names), fr, rid))
+    out.sort(key=lambda t: (-t[1] / max(t[2], 1), -t[1], t[0].lower()))
+    return out
+
+
+def rig_bones_for_skeleton(bones):
+    """Every bone the game's clips for this skeleton hold (the clips anims_for_skeleton finds), or an
+    empty set when the animations haven't been read."""
+    rows = anims_for_skeleton(bones)
+    if not rows:
+        return set()
+    _key, rigs, by_rig = _rigs_cache["rigs"]
+    want = {r[0] for r in rows}
+    out = set()
+    for rid, names in rigs.items():
+        if any(n in want for n, _fr in by_rig.get(rid, [])):
+            out |= names
+    return out
+
+
+def store_patterns(out, cancel=None):
+    """(part of reading the graph objects) The game's banshee patterns, kept whole in the links file
+    being written - they're small - so an import never reads them. -> how many were kept."""
+    out.execute("CREATE TABLE IF NOT EXISTS patterns (name TEXT PRIMARY KEY, text BLOB)")
+    n = 0
+    try:
+        for pname in names_with_ext(PATTERN_EXT):
+            if cancel and cancel():
+                break
+            try:
+                pdata = read_hit(find(pname))
+            except Exception:                  # noqa: BLE001
+                pdata = None
+            if pdata:
+                out.execute("INSERT OR REPLACE INTO patterns VALUES (?, ?)", (pname, pdata))
+                n += 1
+    except Exception as e:                     # noqa: BLE001
+        print("[AFoPMT] banshee patterns not kept with the graph links: %s" % e)
+    return n
+
+
+def pattern_texts():
+    """{game path: bytes} of the game's banshee patterns as the last read of the graph objects kept
+    them, or None when that read didn't keep them (an older one)."""
+    if not os.path.isfile(links_path()):
+        return None
+    try:
+        con = sqlite3.connect(links_path(), timeout=5)
+        try:
+            if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'patterns'").fetchone():
+                return None
+            return {n: bytes(t) for n, t in con.execute("SELECT name, text FROM patterns")}
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
 def graphs_drawing(stem):
     """Game paths of the graph objects that name the model `stem` (file name without .mmb), as read
     by build_links; [] when they haven't been read."""
@@ -869,18 +1165,67 @@ def users_of_compound(path):
     return sorted(out)
 
 
+def _same_place(a, b):
+    return bool(a and b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 def toc_id(toc_path):
     st = os.stat(toc_path)
     return "%d:%d" % (st.st_size, st.st_mtime_ns)
 
 
+SCHEMA = "2"
+
+
 def _db():
+    """The file list. Every pack's files are kept (`entries`: one row per pack and path, with the
+    pack's place in the load order); `files` is the winner of each path - the file the game uses,
+    from the last pack in load order that has it. Kept apart so that a DLC that stops shipping a
+    file gives the base game's back, and a build stopped part-way is still consistent."""
     con = sqlite3.connect(index_path(), timeout=30)
-    con.execute("CREATE TABLE IF NOT EXISTS packs (pack TEXT PRIMARY KEY, toc TEXT, toc_id TEXT, "
-                "version INTEGER, dds BLOB)")
-    con.execute("CREATE TABLE IF NOT EXISTS files (low TEXT PRIMARY KEY, name TEXT, pack TEXT, "
-                "dds_index INTEGER, slices TEXT)")
+    cols = [r[1] for r in con.execute("PRAGMA table_info(meta)")]
+    if cols and "name" not in cols:            # (the notes of a list from before)
+        con.execute("DROP TABLE meta")
+    con.execute("CREATE TABLE IF NOT EXISTS meta (name TEXT UNIQUE, value TEXT)")
+    if _meta_get(con, "schema") != SCHEMA:     # (a list from before: started afresh, once)
+        for t in ("files", "packs", "entries", "names"):
+            con.execute("DROP TABLE IF EXISTS %s" % t)
+        con.execute("DELETE FROM meta")
+        _meta(con, "schema", SCHEMA)
+        con.commit()
+    con.execute("CREATE TABLE IF NOT EXISTS packs (pack TEXT UNIQUE, toc TEXT, toc_id TEXT, "
+                "version INTEGER, dds BLOB, rank INTEGER)")
+    con.execute("CREATE TABLE IF NOT EXISTS entries (low TEXT, pack TEXT, name TEXT, rank INTEGER, "
+                "dds_index INTEGER, slices TEXT, UNIQUE (low, pack))")
+    con.execute("CREATE INDEX IF NOT EXISTS entries_pack ON entries (pack)")
+    con.execute("CREATE TABLE IF NOT EXISTS files (low TEXT UNIQUE, pack TEXT, name TEXT)")
     return con
+
+
+def _rewin(con, keys_sql, args=()):
+    """Work out again which pack wins each of these paths (the highest in load order that has it).
+    keys_sql: a SELECT of `low` values."""
+    con.execute("DROP TABLE IF EXISTS temp.aff")
+    con.execute("CREATE TEMP TABLE aff (low TEXT UNIQUE)")
+    con.execute("INSERT OR IGNORE INTO temp.aff " + keys_sql, args)
+    con.execute("DELETE FROM files WHERE low IN (SELECT low FROM temp.aff)")
+    con.execute("INSERT INTO files SELECT low, pack, name FROM (SELECT e.low, e.pack, e.name, ROW_NUMBER() OVER "
+                "(PARTITION BY e.low ORDER BY e.rank DESC) AS rn FROM entries e "
+                "WHERE e.low IN (SELECT low FROM temp.aff)) WHERE rn = 1")
+    con.execute("DROP TABLE temp.aff")
+
+
+def _meta(con, name, value=None):
+    """Sets (or, with None, clears) one of the file list's notes."""
+    if value is None:
+        con.execute("DELETE FROM meta WHERE name = ?", (name,))
+    else:
+        con.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (name, str(value)))
+
+
+def _meta_get(con, name):
+    row = con.execute("SELECT value FROM meta WHERE name = ?", (name,)).fetchone()
+    return row[0] if row else None
 
 
 def game_dir():
@@ -898,21 +1243,31 @@ def state():
     packs = game_packs(g)
     out = {"extractor": ex, "game": g, "packs": [p for p, _t in packs], "indexed": [], "stale": [],
            "files": 0, "oodle": "", "ready": False, "why": ""}
-    try:
-        out["oodle"] = PpOoz().path
-    except PullError:
-        out["oodle"] = ""
+    moved = set()
+    # (where the decoder is: found, not loaded - a library is only loaded when a file is decoded)
+    out["oodle"] = (pp_ooz_candidates() or [""])[0]
     if os.path.isfile(index_path()):
         try:
             con = _db()
             have = {r[0]: (r[1], r[2]) for r in con.execute("SELECT pack, toc_id, version FROM packs")}
-            out["files"] = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+            where = {r[0]: r[1] for r in con.execute("SELECT pack, toc FROM packs")}
+            unfinished = _meta_get(con, "names_stale") is not None
+            # (the count noted when the list was built: counting a large list reads all of it,
+            # which takes a second or two the first time after the computer starts)
+            out["files"] = int(_meta_get(con, "files") or 0)
             con.close()
             for p, toc in packs:
-                if p in have and have[p] == (toc_id(toc), INDEX_VERSION):
+                # (an install moved since: same archives, another place - the list is brought up to
+                # date by building it again, which then only notes the new places)
+                if p in have and have[p] == (toc_id(toc), INDEX_VERSION) and _same_place(where.get(p), toc):
                     out["indexed"].append(p)
                 else:
+                    if p in have and have[p] == (toc_id(toc), INDEX_VERSION):
+                        moved.add(p)
                     out["stale"].append(p)
+            if unfinished and not out["stale"]:
+                out["stale"] = [p for p, _t in packs][:1]
+                out["unfinished"] = True
             # (a pack the list has that the game no longer does: the list is out of date too)
             out["stale"] += [p for p in have if p not in {q for q, _t in packs}] if packs else []
         except (sqlite3.Error, OSError):
@@ -924,7 +1279,10 @@ def state():
     elif not packs:
         out["why"] = "Point at the game's folder"
     elif out["stale"]:
-        out["why"] = ("Build the file list" if not out["indexed"]
+        out["why"] = ("The last build stopped part-way: finish it" if out.get("unfinished")
+                      else "The game moved: build the file list again (quick: nothing is read again)"
+                      if moved and set(out["stale"]) <= moved
+                      else "Build the file list" if not out["indexed"] and not moved
                       else "The game changed: build the file list again")
     else:
         out["ready"] = True
@@ -962,27 +1320,36 @@ def build_index(progress=None, cancel=None):
     def check():
         if cancel is not None and cancel():
             raise Cancelled("Stopped. What was read so far is kept.")
-    redo = False
+    rank = {p: k for k, (p, _t) in enumerate(packs)}       # (load order: later packs win)
     try:
-        # packs that are gone (a DLC uninstalled): their files are no longer the game's
+        # packs that are gone (a DLC uninstalled): their files are no longer the game's - and what
+        # they had replaced is the game's again (every pack's files are kept, so it is there)
         have = {p for p, _t in packs}
         gone = [r[0] for r in con.execute("SELECT pack FROM packs") if r[0] not in have]
         for p in gone:
-            con.execute("DELETE FROM files WHERE pack = ?", (p,))
+            _meta(con, "names_stale", 1)
+            con.execute("DROP TABLE IF EXISTS temp.oldk")
+            con.execute("CREATE TEMP TABLE oldk AS SELECT low FROM entries WHERE pack = ?", (p,))
+            con.execute("DELETE FROM entries WHERE pack = ?", (p,))
             con.execute("DELETE FROM packs WHERE pack = ?", (p,))
-            redo = True                        # (what it had replaced has to come back)
-        if gone:
+            _rewin(con, "SELECT low FROM temp.oldk")
             con.commit()
-        # which packs will be read: from the first one that changed on (see below). The bar gives
-        # each its share by the size of its file table, and splits that share between decrypting,
-        # walking and saving by how long each took last time (or earlier in this run)
-        todo, r_ = [], redo
+        # packs read before and unchanged: only where they are (a moved install) and their place in
+        # the load order (a DLC added before them) are brought up to date - nothing is read again
+        todo = []
         for pack, toc in packs:
-            row = con.execute("SELECT toc_id, version FROM packs WHERE pack = ?", (pack,)).fetchone()
-            if row == (toc_id(toc), INDEX_VERSION) and not r_:
+            row = con.execute("SELECT toc_id, version, toc, rank FROM packs WHERE pack = ?", (pack,)).fetchone()
+            if not row or row[:2] != (toc_id(toc), INDEX_VERSION):
+                todo.append(pack)              # (only packs that changed are read: no others with them)
                 continue
-            r_ = True
-            todo.append(pack)
+            if not _same_place(row[2], toc):
+                con.execute("UPDATE packs SET toc = ? WHERE pack = ?", (toc, pack))
+                _archives.clear()
+            if row[3] != rank[pack]:
+                con.execute("UPDATE packs SET rank = ? WHERE pack = ?", (rank[pack], pack))
+                con.execute("UPDATE entries SET rank = ? WHERE pack = ?", (rank[pack], pack))
+                _rewin(con, "SELECT low FROM entries WHERE pack = ?", (pack,))
+            con.commit()
         tsize = {p: max(1, os.path.getsize(t)) for p, t in packs if p in todo}
         rates = load_timing()                  # (seconds per byte of file table, per step)
         ph = {"decrypt": rates.get("decrypt", 2.0e-7), "parse": rates.get("parse", 1.0e-7),
@@ -993,7 +1360,7 @@ def build_index(progress=None, cancel=None):
 
         # (the names sorted at the end are all the list's files: as many as now, or what the packs
         # being read will hold - files per byte of file table, from last time, refined as packs are read)
-        have_files = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        have_files = int(_meta_get(con, "files") or 0)
         fpb = [rates.get("files_per_byte", 0.04)]
         est_files = [max(have_files, fpb[0] * sum(tsize.values()))]
 
@@ -1032,7 +1399,6 @@ def build_index(progress=None, cancel=None):
             if pack not in todo:
                 continue
             ident = toc_id(toc)
-            redo = True
             arc = sdf_archive.SdfArchive(toc, _NoOodle("no Oodle needed for the list"), cipher=cipher)
             clock = {"decrypt": time.monotonic(), "parse": None}
 
@@ -1054,10 +1420,13 @@ def build_index(progress=None, cancel=None):
             check()
             if progress:
                 progress("Saving the %s file list" % pack, frac_at(pack, "save", 0.0))
-            con.execute("DELETE FROM files WHERE pack = ?", (pack,))
-            # (a DLC pack's file replaces the base game's of the same name: packs come base first.
-            # Saved a batch at a time, each asset let go of as it is saved: the game has about 4
-            # million files, and holding them all twice over is gigabytes)
+            # (this pack's files replace its old ones; which pack wins each path is worked out after,
+            # in the same step - a build stopped between packs leaves a consistent list. Saved a
+            # batch at a time, each asset let go of as it is saved: the game has about 4 million files)
+            _meta(con, "names_stale", 1)
+            con.execute("DROP TABLE IF EXISTS temp.oldk")
+            con.execute("CREATE TEMP TABLE oldk AS SELECT low FROM entries WHERE pack = ?", (pack,))
+            con.execute("DELETE FROM entries WHERE pack = ?", (pack,))
             assets, arc.assets = arc.assets, []
             count, step = len(assets), 20000
             assets.reverse()
@@ -1069,15 +1438,18 @@ def build_index(progress=None, cancel=None):
                     a = assets.pop()
                     sl = [[s.decompressed_size, s.compressed_size, int(s.is_compressed), int(s.is_oodle),
                            int(s.is_encrypted), s.offset, s.index, s.page_sizes] for s in a.data_slices]
-                    rows.append((norm(a.name), a.name, pack, a.dds_index, json.dumps(sl, separators=(",", ":"))))
-                con.executemany("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?, ?)", rows)
+                    rows.append((norm(a.name), pack, a.name, rank[pack], a.dds_index, json.dumps(sl, separators=(",", ":"))))
+                con.executemany("INSERT OR REPLACE INTO entries VALUES (?, ?, ?, ?, ?, ?)", rows)
                 done += len(rows)
                 if progress:
                     progress("Saving the %s file list (%s of %s files)" % (pack, format(done, ","), format(count, ",")),
                              frac_at(pack, "save", done / max(1, count)))
-            con.execute("INSERT OR REPLACE INTO packs VALUES (?, ?, ?, ?, ?)",
-                        (pack, toc, ident, INDEX_VERSION, sqlite3.Binary(bytes(arc.dds_block))))
-            con.commit()
+            if progress:
+                progress("Working out which archive set wins each of the %s files" % pack, frac_at(pack, "save", 1.0))
+            _rewin(con, "SELECT low FROM temp.oldk UNION SELECT low FROM entries WHERE pack = ?", (pack,))
+            con.execute("INSERT OR REPLACE INTO packs VALUES (?, ?, ?, ?, ?, ?)",
+                        (pack, toc, ident, INDEX_VERSION, sqlite3.Binary(bytes(arc.dds_block)), rank[pack]))
+            con.commit()                       # (the pack's files and the winners together, or neither)
             total += count
             # (what this pack took: the rest of the run, and the next one, are measured by it)
             t_saved = time.monotonic()
@@ -1093,7 +1465,8 @@ def build_index(progress=None, cancel=None):
                 est_files[0] = max(have_files, fpb[0] * sum(tsize.values()))
             later = todo[todo.index(pack) + 1:]
             rebase(later[0] if later else None)
-        if total or gone or not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
+        stale = _meta_get(con, "names_stale") is not None
+        if total or gone or stale or not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
             if progress:
                 progress("Sorting the names for the search (the last step)", frac_at(None, None, 0.0))
             t_names = time.monotonic()
@@ -1105,6 +1478,9 @@ def build_index(progress=None, cancel=None):
         if read_bytes[0] > 1e5:
             save_timing(names=per_file_names, files_per_byte=fpb[0], **{k_: spent[k_] / read_bytes[0] for k_ in spent if spent[k_] > 0})
         n = con.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        _meta(con, "files", n)                 # (the panel shows it)
+        _meta(con, "names_stale")              # (finished: the search is this list's)
+        con.commit()
         if progress:
             progress("Done", 1.0)
     finally:
@@ -1120,7 +1496,8 @@ def find(rel):
         return None
     try:
         con = _db()
-        row = con.execute("SELECT name, pack, dds_index, slices FROM files WHERE low = ?", (norm(rel),)).fetchone()
+        row = con.execute("SELECT e.name, e.pack, e.dds_index, e.slices FROM files f JOIN entries e "
+                          "ON e.low = f.low AND e.pack = f.pack WHERE f.low = ?", (norm(rel),)).fetchone()
         con.close()
     except sqlite3.Error:
         return None
@@ -1200,7 +1577,10 @@ def search(text, ext=None, limit=60):
             return _search_all(words, limit)
         blob = _names_blob(ext.lower())
         if len(words) > 1:                       # start from the rarest word: fewest lines to look at
-            words.sort(key=blob.count)
+            # (judged on the start of the list, not counted through all of it: which word leads
+            # changes only the time taken - the lines found, and their order, are the same)
+            sample = blob[:1 << 20]
+            words.sort(key=lambda w: (sample.count(w), -len(w)))
         first, rest = words[0], words[1:]
         lows, at = [], 0
         while len(lows) < limit:
@@ -1217,7 +1597,8 @@ def search(text, ext=None, limit=60):
             return []
         con = _db()
         try:
-            names = dict(con.execute("SELECT low, name FROM files WHERE low IN (%s)" % ",".join("?" * len(lows)), lows))
+            names = dict(con.execute("SELECT f.low, e.name FROM files f JOIN entries e ON e.low = f.low AND e.pack = f.pack "
+                                     "WHERE f.low IN (%s)" % ",".join("?" * len(lows)), lows))
         finally:
             con.close()
     except (sqlite3.Error, OSError):
@@ -1254,7 +1635,11 @@ def _archive(pack):
 
 def read(rel):
     """The exact bytes of a game file, or None if the game has no such file."""
-    hit = find(rel)
+    return read_hit(find(rel))
+
+
+def read_hit(hit):
+    """The bytes of a file the list has, from its row as find() gives it (None: None)."""
     if hit is None:
         return None
     name, pack, dds_index, slices = hit
@@ -1272,15 +1657,6 @@ def read(rel):
 _WIN_DEVICES = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
 
 
-def safe_rel(name):
-    """A game path as a path under a folder: no '..', no drive, no absolute."""
-    parts = [p for p in str(name).replace("\\", "/").split("/") if p and p not in (".", "..")]
-    parts = [re.sub(r'[<>:"|?*\x00-\x1f]', "_", p) for p in parts]
-    # (what Windows won't make: a name ending in a dot or space, a device name)
-    parts = [(p.rstrip(". ") or "_") for p in parts]
-    parts = [("_" + p) if p.split(".")[0].upper() in _WIN_DEVICES else p for p in parts]
-    return os.path.join(*parts) if parts else ""
-
 
 def _existing(root, rel):
     """root/rel if it is there in any letter case, else None."""
@@ -1292,33 +1668,48 @@ def pull(rel, out_root):
     """Makes the game file `rel` be under `out_root` at its game path, and returns where it is; the
     game's bytes exactly. A file already there (any letter case) is left as it is. None if the game
     has no such file or nothing is set up."""
+    return pull_info(rel, out_root)[0]
+
+
+def pull_info(rel, out_root):
+    """pull(), and whether the file was there already: -> (path or None, was there)."""
     if not out_root:
-        return None
+        return None, False
     have = _existing(out_root, rel)
     if have:
-        return have
+        return have, True
     hit = find(rel)
     if hit is None:
-        return None
-    data = read(rel)
+        return None, False
+    data = read_hit(hit)
     if data is None:
-        return None
-    sub = safe_rel(hit[0])
-    if not sub:
-        return None
-    # (into the folders that are there already, whatever their letter case)
-    cur = out_root
-    parts = sub.split(os.sep)
-    for part in parts[:-1]:
-        nxt = _ci_path(cur, part)
-        cur = nxt if nxt and os.path.isdir(nxt) else os.path.join(cur, part)
-    os.makedirs(cur, exist_ok=True)
-    dest = os.path.join(cur, parts[-1])
-    tmp = dest + ".part"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, dest)
-    return dest
+        return None, False
+    # (into the folders that are there already, whatever their letter case; a name that can't be a
+    # file there is refused, never renamed onto another file)
+    from . import dest as DEST
+    try:
+        dest = DEST.resolve(out_root, hit[0])
+    except DEST.BadPath as e:
+        raise PullError("%s isn't pulled: %s" % (hit[0], e)) from None
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    if os.path.isfile(dest):                   # (there now - pulled meanwhile, or put there: left as it is)
+        return dest, True
+    import tempfile
+    fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(dest) + ".", suffix=".part", dir=os.path.dirname(dest))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if os.path.isfile(dest):               # (the same, just before the file goes in)
+            os.remove(tmp)
+            return dest, True
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return dest, False
 
 
 def ready():

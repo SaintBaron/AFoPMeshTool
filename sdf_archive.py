@@ -40,6 +40,9 @@ from typing import List, Optional
 log = logging.getLogger("pandorapaint.sdf")
 
 PAGE = 0x10000
+# What one game file may decode to before anything is allocated for it. The largest files the
+# game has are textures of a few hundred MB; a size past this comes from a damaged file table.
+MAX_FILE_BYTES = 1 << 31
 
 # ============================================================================ TOC structure
 MAGIC_WEST = 0x54534557                  # 'WEST' little-endian
@@ -211,9 +214,13 @@ def parse_asset_table(table, is_signed, version, progress=None):
     last_name = None
     stack = [(0, "")]
     push, pop = stack.append, stack.pop
-    try:
+    visits, most = 0, 4 * len(buf) + 16      # (a tree visits each byte about once as a node:
+    try:                                     # far more means its jumps go round in a circle)
         while stack:
             pos, name = pop()
+            visits += 1
+            if visits > most:
+                raise SdfError("the file table's branches loop back on themselves: a damaged table")
             if progress is not None:
                 node += 1
                 if pos > hi:
@@ -238,6 +245,8 @@ def parse_asset_table(table, is_signed, version, progress=None):
                 continue
             if idc < 65 or idc > 90:  # a branch: the jump target is walked second
                 p_next = unpack_from("<I", buf, pos)[0]
+                if p_next >= len(buf):
+                    raise SdfError("a branch of the file table points past its end (0x%x)" % p_next)
                 push((p_next, name))
                 push((pos + 4, name))
                 continue
@@ -352,19 +361,6 @@ def page_layout(decompressed_size, page_sizes):
     return out
 
 
-def decrypt_slice(cipher, comp, decompressed_size, page_sizes, is_compressed=True):
-    """An encrypted slice's bytes, decrypted by `cipher` (still Oodle-compressed where they
-    were). Each compressed page is its own stream; stored pages were never encrypted and are
-    left alone."""
-    if not is_compressed or not page_sizes or len(page_sizes) <= 1:
-        return cipher.decrypt_stream(comp)
-    out, pos = bytearray(), 0
-    for psz, dsz in page_layout(decompressed_size, page_sizes):
-        page = comp[pos:pos + psz]
-        pos += psz
-        out += page if psz == dsz else cipher.decrypt_stream(page)
-    return bytes(out)
-
 
 # ============================================================================ the archive
 STF_STRIDE = 152   # texture-header slot: [u32 length <= 148][STF or DDS header][padding]
@@ -469,7 +465,11 @@ class SdfArchive:
         if f is None:
             if len(handles) >= 8:  # (a few open per thread; the oldest goes)
                 handles.pop(next(iter(handles))).close()
-            f = handles[idx] = open(self._blob(idx), "rb")
+            f = handles[idx] = open(self._blob(idx), "rb")   # noqa: SIM115 (kept open: a small cache, closed as it fills)
+        have = os.fstat(f.fileno()).st_size
+        if size < 0 or offset < 0 or offset + size > have:   # (checked before anything is read)
+            raise SdfError("%s holds %d bytes; the file list wants %d at offset %d"
+                           % (os.path.basename(f.name), have, size, offset))
         f.seek(offset)
         data = f.read(size)
         if len(data) != size:
@@ -500,11 +500,21 @@ class SdfArchive:
         if hdr:
             parts.append(hdr)
         name = getattr(asset, "name", "?")
+        whole = sum(max(0, s.decompressed_size) for s in asset.data_slices)
+        if whole > MAX_FILE_BYTES:
+            raise SdfError("%s would be %d bytes, past the %d a game file can be: a damaged file list"
+                           % (name, whole, MAX_FILE_BYTES))
         for s in asset.data_slices:
             comp = self._read(s.index, s.offset, s.compressed_size)
             if not s.is_compressed:
+                if len(comp) < s.decompressed_size:   # (a short file read as whole would be wrong bytes)
+                    raise SdfError("%s: a stored slice holds %d bytes, the file list says %d"
+                                   % (name, len(comp), s.decompressed_size))
                 if s.is_encrypted:
                     comp = self.cipher.decrypt_stream(comp)
+                    if len(comp) < s.decompressed_size:
+                        raise SdfError("%s: a stored slice decrypted to %d bytes, not %d"
+                                       % (name, len(comp), s.decompressed_size))
                 parts.append(comp[:s.decompressed_size])
                 continue
             layout = page_layout(s.decompressed_size, s.page_sizes)
@@ -530,13 +540,9 @@ class SdfArchive:
                 if s.is_encrypted:
                     page = self.cipher.decrypt_stream(page)
                 out += self._decompress(page, dsz, name)
+            if len(out) != s.decompressed_size:
+                raise SdfError("%s: its pages decoded to %d bytes, the file list says %d"
+                               % (name, len(out), s.decompressed_size))
             parts.append(bytes(out))
         return b"".join(parts)
 
-    def extract_to(self, asset, out_root):
-        data = self.extract(asset)
-        dest = os.path.join(out_root, *asset.name.split("/"))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "wb") as f:
-            f.write(data)
-        return dest

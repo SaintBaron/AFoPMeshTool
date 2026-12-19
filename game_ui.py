@@ -10,6 +10,56 @@ from . import game_pull as GP
 from . import graph_ui
 from . import mgraph as MG
 
+# ---- who owns the background work --------------------------------------------------------------------
+# Turning the add-on off and on again loads this module afresh; a worker of the old one may still be
+# finishing. The registry below lives as long as Blender does: each time the add-on is turned on is a
+# generation, and a worker or timer of an earlier one does nothing more (no new work, no saving,
+# no redraws) - and while one is still stopping, no new file list or graph read starts.
+import sys as _sys
+import types as _types
+_REG = _sys.modules.get("_afop_mesh_tool_workers")
+if _REG is None:
+    _REG = _sys.modules["_afop_mesh_tool_workers"] = _types.ModuleType("_afop_mesh_tool_workers")
+    _REG.gen, _REG.threads = 0, {}
+_GEN = [0]                  # (this module's generation: set when registered)
+_timers = []                # (the timers this generation registered, unregistered when turned off)
+
+
+def current():
+    """This generation is the add-on as it is now (registered, not turned off since)."""
+    return _GEN[0] != 0 and _REG.gen == _GEN[0]
+
+
+def _timer(fn, first_interval):
+    """bpy.app.timers.register, owned by this generation: the call is dropped once it is over."""
+    gen = _GEN[0]
+
+    def run():
+        if gen == 0 or _REG.gen != gen:
+            return None
+        return fn()
+    _timers.append(run)
+    try:
+        bpy.app.timers.register(run, first_interval=first_interval)
+    except Exception:                          # noqa: BLE001
+        pass
+    return run
+
+
+def _own(name, t):
+    """A worker of this generation, known to the registry (so a later one waits for it)."""
+    t._afop_gen = _GEN[0]
+    _REG.threads[name] = t
+    return t
+
+
+def _earlier_running():
+    """A worker of an earlier generation still finishing, or None."""
+    for name, t in list(_REG.threads.items()):
+        if t.is_alive() and getattr(t, "_afop_gen", 0) != _GEN[0]:
+            return name
+    return None
+
 
 # ---- settings in the tool's settings file ------------------------------------------------------------
 def load_settings():
@@ -21,12 +71,10 @@ def load_settings():
 
 
 def save_settings():
-    import json
     mem = graph_ui._memory()
     mem["game_pull"] = dict(GP.SETTINGS)
     try:
-        with open(graph_ui._memory_file(), "w", encoding="utf-8") as fh:
-            json.dump(mem, fh, indent=1)
+        graph_ui.write_memory(mem)
     except OSError as e:
         print(f"[AFoPMT] {e}")
     _forget_misses()
@@ -40,9 +88,60 @@ def _forget_misses():
 
 
 _state = [None]
-
-
+_state_last = [None]       # (the last state worked out: shown while it is worked out again)
 _looked = [False]
+_warm = {"thread": None}
+
+
+def _bg():
+    return bpy.app.background
+
+
+def warm():
+    """Works out where things stand (the settings, the game's archives, the file list, the graph
+    links) on a thread of its own, so the panel never waits on the disk to draw: the first look
+    after Blender starts reads files the system hasn't cached yet. Redraws when done."""
+    if _bg():
+        return
+    t = _warm["thread"]
+    if t is not None and t.is_alive():
+        return
+    import threading
+    graph_ui._memory_file()                    # (resolved here, on the main thread: the thread uses it as is)
+
+    def run():
+        try:
+            state()
+            links_state()
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] game files: {e}")
+    t = _own("warm", threading.Thread(target=run, name="afop-game-state", daemon=True))
+    _warm["thread"] = t
+    t.start()
+
+    def done():
+        if t.is_alive():
+            return 0.1
+        _redraw()
+        return None
+    _timer(done, 0.1)
+
+
+def state_for_panel():
+    """state() for drawing: never waits. None (or the last state) while it is being worked out."""
+    if _state[0] is not None:
+        return _state[0]
+    if _bg():
+        return state()
+    warm()
+    return _state_last[0]
+
+
+def links_state_for_panel():
+    if _links["state"] is not None or _bg():
+        return links_state()
+    warm()
+    return None
 
 
 def state():
@@ -54,7 +153,9 @@ def state():
                     save_settings()
             except Exception as e:             # noqa: BLE001
                 print(f"[AFoPMT] game files: {e}")
-        _state[0] = GP.state()
+        st = GP.state()
+        _state[0] = _state_last[0] = st
+        return st
     return _state[0]
 
 
@@ -95,8 +196,7 @@ def pull_many(rels, root):
     got, lines = [], []
     for rel in rels:
         try:
-            before = GP._existing(root, rel)
-            p = GP.pull(rel, root)
+            p, before = GP.pull_info(rel, root)
             if p:
                 got.append(p)
                 if before:
@@ -196,7 +296,7 @@ def _redraw():
     try:
         for w in bpy.context.window_manager.windows:
             for a in w.screen.areas:
-                if a.type == 'VIEW_3D':
+                if a.type in ('VIEW_3D', 'PROPERTIES'):
                     a.tag_redraw()
     except Exception:                          # noqa: BLE001
         pass
@@ -206,7 +306,8 @@ def _build_worker():
     def prog(text, frac):
         _build["text"], _build["frac"] = text, max(0.0, min(1.0, frac))
     try:
-        res = GP.build_index(prog, cancel=lambda: _build["stop"])
+        gen = _GEN[0]
+        res = GP.run_job("index", prog, cancel=lambda: _build["stop"] or _REG.gen != gen)
         _build["done"] = (True, f"{res['files']:,} game files listed, from {res['packs']} archive set(s)")
     except GP.Cancelled as e:
         _build["done"] = (False, str(e))
@@ -225,10 +326,12 @@ def _build_finish():
     if done:
         _build["ok"], _build["note"] = done
         print(f"[AFoPMT] {done[1]}")
+    if not current():                          # (turned off meanwhile: nothing more is started)
+        return
     _forget_misses()
     _links["state"] = None
     if done and done[0] and not bpy.app.background:   # (a new list: its graph objects are read next)
-        bpy.app.timers.register(lambda: (start_links(), None)[1], first_interval=0.5)
+        _timer(lambda: (start_links(), None)[1], 0.5)
     _redraw()
 
 
@@ -242,19 +345,24 @@ def _build_timer():
 
 def start_build(wait=False):
     """Starts reading the file list. wait=True (no window: tests, scripts) reads it here and now."""
+    if not current():
+        return False
+    if _earlier_running() in ("build", "links"):
+        _build.update(ok=False, note="The add-on's last run is still stopping: try again in a moment")
+        return False
     if building():
         return False
     import threading
     import time
     _build.update(stop=False, text="Starting", frac=0.0, done=None, note="", began=time.monotonic())
-    t = threading.Thread(target=_build_worker, name="afop-file-list", daemon=True)
+    t = _own("build", threading.Thread(target=_build_worker, name="afop-file-list", daemon=True))
     _build["thread"] = t
     t.start()
     if wait:
         t.join()
         _build_finish()
     else:
-        bpy.app.timers.register(_build_timer, first_interval=0.25)
+        _timer(_build_timer, 0.25)
     return True
 
 
@@ -263,6 +371,31 @@ def stop_build(wait=False):
     t = _build["thread"]
     if wait and t is not None:
         t.join(20)
+
+
+def _stop_all(seconds=10.0):
+    """Turning off: every worker of this generation told to stop, then waited for together (at
+    most `seconds` in all). -> the names of any still running (they stop at their next check and
+    publish nothing)."""
+    import time
+    _build["stop"] = _links["stop"] = True
+    end = time.monotonic() + seconds
+    left = []
+    for name, t in list(_REG.threads.items()):
+        if getattr(t, "_afop_gen", 0) != _GEN[0]:
+            continue
+        t.join(max(0.0, end - time.monotonic()))
+        if t.is_alive():
+            left.append(name)
+    ended = [job for job in ("index", "links") if GP._procs.get(job) is not None]
+    if left and ended:                         # (a build's own process: ended, then its thread let finish)
+        for job in ended:
+            GP.stop_job(job, 0.5)
+        for name, t in list(_REG.threads.items()):
+            if name in left:
+                t.join(2.0)
+        left = [n for n in left if _REG.threads.get(n) is not None and _REG.threads[n].is_alive()]
+    return left
 
 
 class AMTGameIndex(bpy.types.Operator):
@@ -279,7 +412,9 @@ class AMTGameIndex(bpy.types.Operator):
         except GP.PullError as e:
             self.report({'ERROR'}, str(e))
             return {'CANCELLED'}
-        start_build(wait=bpy.app.background)
+        if not start_build(wait=bpy.app.background):
+            self.report({'INFO'}, _build["note"] or "The file list is already being built")
+            return {'CANCELLED'}
         if bpy.app.background:
             self.report({'INFO'} if _build["ok"] else {'ERROR'}, _build["note"])
             return {'FINISHED'} if _build["ok"] else {'CANCELLED'}
@@ -309,7 +444,9 @@ def _links_worker():
     def prog(text, frac):
         _links["text"], _links["frac"] = text, max(0.0, min(1.0, frac))
     try:
-        res = GP.build_links(prog, cancel=lambda: _links["stop"])
+        gen = _GEN[0]
+        res = GP.run_job("links", prog, cancel=lambda: _links["stop"] or _REG.gen != gen,
+                         publish_ok=lambda: _REG.gen == gen)
         _links["done"] = (True, f"{res['graphs']:,} graph objects and compound nodes known"
                                 + (f" ({res['reused']:,} unchanged, not read again)" if res.get("reused") else "")
                                 + ": a model's materials are found whichever one draws it"
@@ -325,6 +462,8 @@ def _links_worker():
 def _links_finish():
     done = _links["done"]
     _links["thread"], _links["done"], _links["state"] = None, None, None
+    if not current():
+        return
     if done:
         _links["ok"], _links["note"] = done
         print(f"[AFoPMT] {done[1]}")
@@ -347,19 +486,24 @@ def _links_timer():
 def start_links(wait=False):
     """Reads the game's graph objects for the models they name, in the background (wait=True: here
     and now). Not while the file list is being built."""
+    if not current():
+        return False
+    if _earlier_running() in ("build", "links"):
+        _links.update(ok=False, note="The add-on's last run is still stopping: try again in a moment")
+        return False
     if links_reading() or building():
         return False
     import threading
     import time
     _links.update(stop=False, text="Starting", frac=0.0, done=None, note="", asked=True, began=time.monotonic())
-    t = threading.Thread(target=_links_worker, name="afop-graph-links", daemon=True)
+    t = _own("links", threading.Thread(target=_links_worker, name="afop-graph-links", daemon=True))
     _links["thread"] = t
     t.start()
     if wait:
         t.join()
         _links_finish()
     else:
-        bpy.app.timers.register(_links_timer, first_interval=0.5)
+        _timer(_links_timer, 0.5)
     return True
 
 
@@ -384,7 +528,7 @@ def _maybe_start_links():
         except Exception as e:                 # noqa: BLE001
             print(f"[AFoPMT] graph objects not read: {e}")
         return None
-    bpy.app.timers.register(later, first_interval=1.0)
+    _timer(later, 1.0)
 
 
 class AMTGameLinks(bpy.types.Operator):
@@ -394,7 +538,7 @@ class AMTGameLinks(bpy.types.Operator):
 
     def execute(self, context):
         if not start_links(wait=bpy.app.background):
-            self.report({'INFO'}, "Already reading, or the file list is being built")
+            self.report({'INFO'}, _links["note"] if _earlier_running() else "Already reading, or the file list is being built")
             return {'CANCELLED'}
         if bpy.app.background:
             self.report({'INFO'} if _links["ok"] else {'ERROR'}, _links["note"])
@@ -459,7 +603,6 @@ class AMTGameImport(bpy.types.Operator):
             r = bpy.ops.import_scene.afop_mmb(filepath=model)
         finally:
             extras_ui.PREFERRED_SOURCE[0] = None
-        graphs = [p for p in got if p.lower().endswith(".mgraphobject")]
         gs = context.scene.amt_game
         n_mat, mat_lines = extras_ui.auto_materials.last
         gs.last = (f"{os.path.basename(model)} imported; " + (mat_lines[0] if mat_lines else "no materials"))
@@ -490,6 +633,48 @@ class AMTGamePull(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class AMTGameImportAnim(bpy.types.Operator):
+    """Pull this animation from the game and put it on the selected armature (or the selected mesh's):
+    import the model it is for first"""
+    bl_idname = "amt.game_import_anim"
+    bl_label = "Import Animation From Game"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    name: bpy.props.StringProperty()
+    way: bpy.props.IntProperty(default=-2, options={'SKIP_SAVE'})   # (-2: as the panel says; -1: as stored; n: that way)
+
+    def execute(self, context):
+        from . import anim_io
+        arm = anim_io.target_armature(context)
+        if arm is None:
+            self.report({'ERROR'}, "Select the armature to put it on (or one of its meshes): import the model it is for first.")
+            return {'CANCELLED'}
+        try:
+            data = GP.read(self.name)
+        except GP.PullError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        if data is None:
+            self.report({'ERROR'}, "Not in the game.")
+            return {'CANCELLED'}
+        root = GP.SETTINGS.get("out") or ""
+        if root and os.path.isdir(root):          # (kept with the loose files, as everything pulled is)
+            pull_many([self.name], root)
+        if context.object is not None and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        try:
+            line = anim_io.bind(context, arm, data=data, start=context.scene.frame_start,
+                                name=os.path.splitext(os.path.basename(self.name))[0], game_name=self.name,
+                                way=None if self.way == -2 else self.way)
+        except anim_io.AnimError as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
+        anim_io.set_preserve_volume(arm, True)
+        context.scene.amt_game.last = line[:200]
+        self.report({'INFO'}, line)
+        return {'FINISHED'}
+
+
 # ---- the search list ----------------------------------------------------------------------------------
 MAX_RESULTS = 80
 _typing = [0]
@@ -501,7 +686,7 @@ def _apply_search(gs):
     text = gs.search.strip()
     if not text or not GP.ready() or building():
         return
-    ext = {"MMB": ".mmb", "GRAPH": ".mgraphobject", "COMPOUND": ".mcompoundnode", "ANY": None}[gs.kind]
+    ext = {"MMB": ".mmb", "GRAPH": ".mgraphobject", "COMPOUND": ".mcompoundnode", "ANIM": ".anim", "ANY": None}[gs.kind]
     found = GP.search(text, ext, MAX_RESULTS + 1)
     gs.more = len(found) > MAX_RESULTS
     for n in found[:MAX_RESULTS]:
@@ -526,7 +711,7 @@ def _on_search(self, context):
             except ReferenceError:             # (the scene is gone)
                 pass
         return None
-    bpy.app.timers.register(later, first_interval=0.12)
+    _timer(later, 0.12)
 
 
 class AMTGameResult(bpy.types.PropertyGroup):
@@ -540,6 +725,7 @@ class AMTGameSettings(bpy.types.PropertyGroup):
         ("MMB", "Models", "Models (.mmb): Import pulls one and loads it"),
         ("GRAPH", "Graph objects", "Graph objects (.mgraphobject): choose one to see the models it draws"),
         ("COMPOUND", "Compound nodes", "Compound nodes (.mcompoundnode), where many props are drawn: choose one to see its models"),
+        ("ANIM", "Animations", "Animations (.anim): Import puts one on the selected armature (import its model first)"),
         ("ANY", "Any file", "Every game file")])
     results: bpy.props.CollectionProperty(type=AMTGameResult)
     result_index: bpy.props.IntProperty()
@@ -590,11 +776,14 @@ class AMT_UL_game(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
         low = item.name.lower()
         row = layout.row(align=True)
-        row.label(text=os.path.basename(item.name), icon="MESH_DATA" if low.endswith(".mmb") else "FILE")
+        row.label(text=os.path.basename(item.name), icon="MESH_DATA" if low.endswith(".mmb") else
+                  "ACTION" if low.endswith(".anim") else "FILE")
         sub = row.row()
         sub.alignment = 'RIGHT'
         if low.endswith(".mmb"):
             sub.operator("amt.game_import", text="Import", icon="IMPORT").name = item.name
+        elif low.endswith(".anim"):
+            sub.operator("amt.game_import_anim", text="Import", icon="IMPORT").name = item.name
         else:
             sub.operator("amt.game_pull", text="Pull", icon="IMPORT").name = item.name
 
@@ -620,15 +809,27 @@ def _short(p, n=46):
     return p if len(p) <= n else "..." + p[-(n - 3):]
 
 
+def draw_load(lay, context):
+    """The ways to load a model, in the panel's top box: a file on disk, or a model straight from
+    the game (search, then Import)."""
+    r = lay.row(align=True)
+    r.scale_y = 1.2
+    r.operator("import_scene.afop_mmb", text="Import a Model File (.mmb)", icon="FILEBROWSER")
+    draw_game(lay, context)
+
+
 def draw_game(lay, context):
     gs = context.scene.amt_game
-    st = state()
-    need_setup = not st["ready"]
+    st = state_for_panel()
     box = lay.box()
     r = box.row()
-    r.prop(gs, "setup_open", text="", icon='TRIA_DOWN' if (gs.setup_open or need_setup) else 'TRIA_RIGHT', emboss=False)
-    r.label(text="Set up" + ("" if st["ready"] else ": " + st["why"]), icon="CHECKMARK" if st["ready"] else "ERROR")
-    if gs.setup_open or need_setup:
+    if st is None:                             # (worked out on a thread: the panel doesn't wait)
+        r.label(text="From the game: looking for the game...", icon="TIME")
+        return
+    r.prop(gs, "setup_open", text="", icon='TRIA_DOWN' if gs.setup_open else 'TRIA_RIGHT', emboss=False)
+    r.label(text="From the game (Tsaheylu Extractor)" + ("" if st["ready"] else ": " + st["why"]),
+            icon="CHECKMARK" if st["ready"] else "ERROR")
+    if gs.setup_open:
         col = box.column(align=True)
         for kind, title, val in (("extractor", "Tsaheylu Extractor", st["extractor"]),
                                  ("game", "Game", st["game"]),
@@ -643,6 +844,8 @@ def draw_game(lay, context):
             r.operator("amt.game_folder", text="", icon="FILE_FOLDER").kind = "oodle"
         if not (st["extractor"] and st["packs"] and st["oodle"]):
             box.operator("amt.game_detect", icon="VIEWZOOM")
+    # (shown with the set-up closed too: what is running, and the one thing left to do)
+    if gs.setup_open or building() or not st["ready"]:
         if building():
             r = box.row(align=True)
             if hasattr(r, "progress"):
@@ -655,6 +858,7 @@ def draw_game(lay, context):
         elif st["extractor"] and st["packs"]:
             r = box.row()
             txt = ("Build file list (a few minutes)" if not st["indexed"]
+                   else "Finish building the file list" if st.get("unfinished")
                    else "Build file list again" if st["stale"] else f"File list: {st['files']:,} files")
             r.operator("amt.game_index", text=txt, icon="FILE_REFRESH")
     if _build["note"] and not building():
@@ -670,15 +874,16 @@ def draw_game(lay, context):
             r.label(text=bar_text(_links, "Graph objects: "), icon="TIME")
         r.operator("amt.game_links_stop", text="", icon="CANCEL")
         box.label(text=_short(_links["text"], 64), icon="TIME")
-    elif not links_state()["ready"]:
+    elif (links_state_for_panel() or {"ready": True})["ready"] is False:
         _maybe_start_links()
         r = box.row()
         r.operator("amt.game_links", text="Read graph objects (finds every model's materials)", icon="FILE_REFRESH")
         if _links["note"]:
             box.label(text=_short(_links["note"], 64), icon="CHECKMARK" if _links["ok"] else "ERROR")
-    r = lay.row(align=True)
+    r = box.row(align=True)
     r.prop(gs, "search", text="", icon="VIEWZOOM")
     r.prop(gs, "kind", text="")
+    lay = box
     if len(gs.results):
         lay.template_list("AMT_UL_game", "", gs, "results", gs, "result_index", rows=min(8, max(3, len(gs.results))))
         if 0 <= gs.result_index < len(gs.results):
@@ -710,10 +915,12 @@ def draw_game(lay, context):
         lay.label(text=_short(e, 70), icon="ERROR")
 
 
-classes = (AMTGameResult, AMTGameSettings, AMTGameFolder, AMTGameDetect, AMTGameIndex, AMTGameIndexStop, AMTGameLinks, AMTGameLinksStop, AMTGameImport, AMTGamePull, AMT_UL_game)
+classes = (AMTGameResult, AMTGameSettings, AMTGameFolder, AMTGameDetect, AMTGameIndex, AMTGameIndexStop, AMTGameLinks, AMTGameLinksStop, AMTGameImport, AMTGamePull, AMTGameImportAnim, AMT_UL_game)
 
 
 def register():
+    _REG.gen += 1
+    _GEN[0] = _REG.gen
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.amt_game = bpy.props.PointerProperty(type=AMTGameSettings)
@@ -722,11 +929,24 @@ def register():
     except Exception as e:                     # noqa: BLE001
         print(f"[AFoPMT] game files: {e}")
     MG.GAME_PULL[0] = pull_hook
+    warm()                                     # (so the panel has it before it is first looked at)
 
 
 def unregister():
-    stop_build(wait=True)
-    stop_links(wait=True)
+    gen = _GEN[0]
+    if _REG.gen == gen:
+        _REG.gen += 1                          # (this generation is over: its timers and workers do nothing more)
+    for fn in _timers:
+        try:
+            if bpy.app.timers.is_registered(fn):
+                bpy.app.timers.unregister(fn)
+        except Exception:                      # noqa: BLE001
+            pass
+    _timers.clear()
+    _GEN[0] = gen                              # (kept: the workers' own checks compare against it)
+    left = _stop_all(10.0)
+    if left:
+        print("[AFoPMT] still stopping in the background: " + ", ".join(left) + " (nothing of theirs is kept)")
     MG.GAME_PULL[0] = None
     try:
         del bpy.types.Scene.amt_game

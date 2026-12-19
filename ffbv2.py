@@ -2537,6 +2537,14 @@ def dw_document(g, opened=None, file_prefix=True, sort_keys=True):
     return "".join(out), notes
 
 
+
+def _text_path(path):
+    """Where a file's text form goes: beside it, '_text' added to its name, its own extension kept
+    (x.mgraphobject -> x_text.mgraphobject). Never a .sjson file."""
+    root, ext = os.path.splitext(str(path))
+    return root + "_text" + (ext or ".txt")
+
+
 def dw_decode(path, out=None):
     """`doc`: binary -> the SJSON document, by the deterministic walk. Returns the out path."""
     g = dw_load(path)
@@ -2549,7 +2557,7 @@ def dw_decode(path, out=None):
         for n in notes[:20]:
             head.append("// note: " + n)
     if out is None:
-        out = str(path) + ".sjson"
+        out = _text_path(path)
     with open(out, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
         f.write("\n".join(head) + ("\n" if head else "") + text)
     return out
@@ -4072,7 +4080,7 @@ def graph_unbake(path, out=None):
         out = out or (os.path.splitext(path)[0] + ".plain" + os.path.splitext(path)[1])
         ptext = text if text.endswith(nl) else text + nl
         sjson_strict(ptext)
-        with open(out + ".sjson", "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+        with open(_text_path(out), "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
             fh.write(ptext)
         same = True
         if b"\x00" in head:
@@ -4082,21 +4090,21 @@ def graph_unbake(path, out=None):
                 if data == orig:
                     same = True; break
         nul = b"\x00" in head
-        print(f"{path}: already plain (not baked) - its text form is in {out}.sjson"
+        print(f"{path}: already plain (not baked) - its text form is in {_text_path(out)}"
               f"{'; compiles back to the same bytes' if same and nul else ''}"
               f"{'' if same else '; WARNING: does not compile back to the same bytes'}")
-        return out + ".sjson"
+        return _text_path(out)
     body = ["{"] + [l[1:] if l.startswith("\t") else l for l in lines[a + 1:b]] + ["}", ""]
     ptext = nl.join(body)
     data, n = sj_compile(ptext)
     out = out or (os.path.splitext(path)[0] + ".plain" + (os.path.splitext(path)[1] if b"\x00" in head else ".mgraphobject"))
     with open(out, "wb") as fh:
         fh.write(data)
-    with open(out + ".sjson", "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
+    with open(_text_path(out), "w", encoding="utf-8", errors="surrogateescape", newline="") as fh:
         fh.write(ptext)
     g2 = dw_load(out); back = dw_document(g2, dw_open(g2))[0]
     same = back.replace("\r\n", "\n").rstrip("\n") == ptext.replace("\r\n", "\n").rstrip("\n")
-    print(f"{path}: authored copy written as a plain graph -> {out} ({len(data)} bytes; text in {out}.sjson); "
+    print(f"{path}: authored copy written as a plain graph -> {out} ({len(data)} bytes; text in {_text_path(out)}); "
           f"reads back {'identical' if same else 'DIFFERENT - do not use'}")
     return out
 
@@ -4383,6 +4391,7 @@ class GraphDoc:
         r = repr(f); return r
 
     def set_field(self, nid, name, value, kind=None):
+        self._fgen = self.__dict__.get("_fgen", 0) + 1     # (field values changed: indexes of them are stale)
         i = self._index()[nid]; k0, nd = self._nodes_list()[i]
         L = nd[1]; v = self.val(value, kind)
         for j, (k, _v) in enumerate(L):
@@ -4939,7 +4948,7 @@ def graph_set(path, assigns, pins, out=None, renumber=False, byvalue=False):
         PT = json.load(fh).get("types", {}); shrule_load(pins)
     D = _bg_fields(tree)
     if "ExecInfo" not in D:
-        print(f"{path}: plain graph - edit the value in its .sjson and use `compile`; graphset is for baked graphs"); return None
+        print(f"{path}: plain graph - edit the value in its _text copy and use `compile`; graphset is for baked graphs"); return None
     O = _bg_fields(D["_OriginalState"])
     conn = {}
     cb = O.get("connectionsById")
@@ -5197,7 +5206,7 @@ def lint_cli(path, ext=None, out=None, limit=60, schema=None, target="binary", n
     from collections import Counter
     if not os.path.isfile(path):
         print(f"lint: no such file: {path}\n"
-              f"      give it an SJSON text file, e.g. one written by:  python3 ffbv2.py doc <binary> -o out.sjson")
+              f"      give it an SJSON text file, e.g. one written by:  python3 ffbv2.py doc <binary> -o out_text.<ext>")
         return [("fix", "", "file not found")]
     text = open(path, encoding="utf-8", errors="surrogateescape").read()
     sch = None
@@ -5332,10 +5341,10 @@ def layer_unpack(path, outdir=None):
     head, cells = layer_split(raw)
     outdir = outdir or (path + ".cells")
     os.makedirs(outdir, exist_ok=True)
-    with open(os.path.join(outdir, "header.sjson"), "wb") as fh:
+    with open(os.path.join(outdir, "header.txt"), "wb") as fh:
         fh.write(head)
     for cid, b in cells:
-        with open(os.path.join(outdir, "cell_%d.sjson" % cid), "wb") as fh:
+        with open(os.path.join(outdir, "cell_%d.txt" % cid), "wb") as fh:
             fh.write(b + b"\n")
     with open(os.path.join(outdir, "order.txt"), "w") as fh:
         fh.write("".join("%d\n" % c for c, _ in cells))
@@ -5442,7 +5451,7 @@ def layer_add(indir, entity_file, level=None):
                              "(template, spline or sound data): give --level N, copied from a similar entity" % ty)
     sjson_strict("{\n" + ent + "\n}")                     # must parse
     cid = cell_of(x, z, level)
-    fn = os.path.join(indir, "cell_%d.sjson" % cid)
+    fn = os.path.join(indir, "cell_%d.txt" % cid)
     if os.path.isfile(fn):
         old = open(fn, "rb").read().decode("latin1").replace("\r\n", "\n").rstrip()
         if not old.endswith("}"):
@@ -5462,10 +5471,10 @@ def layer_add(indir, entity_file, level=None):
 
 
 def layer_pack(indir, out=None, grow=True):
-    head = open(os.path.join(indir, "header.sjson"), "rb").read()
+    head = open(os.path.join(indir, "header.txt"), "rb").read()
     have = {}
     for fn in os.listdir(indir):
-        m = re.match(r"^cell_(\d+)\.sjson$", fn)
+        m = re.match(r"^cell_(\d+)\.txt$", fn)
         if m:
             b = open(os.path.join(indir, fn), "rb").read().replace(b"\r\n", b"\n").rstrip(b" \t\r\n")
             sjson_strict(_ly_decode(b)[0])                     # must parse; raises with line number
@@ -5677,17 +5686,17 @@ Binary <-> SJSON text, byte-exact on 617,562 / 617,562 corpus files; unbake of c
 graph editing. The corpus scans and research tools are in ffbv2_research.py.
 
 USAGE
-  python3 ffbv2.py doc <file> [-o out.sjson]
+  python3 ffbv2.py doc <file> [-o out_text.<ext>]
                                                binary -> the SJSON DOCUMENT by the deterministic
                                                typecode walk (no search). Exits 2 if the walk
                                                does not close; nothing is guessed.
-  python3 ffbv2.py compile <file.sjson> [-o out]
+  python3 ffbv2.py compile <text file> [-o out]
                                                SJSON text -> BV2 binary, by the writer laws.
-  python3 ffbv2.py roundtrip <file> [-o keep.sjson]
+  python3 ffbv2.py roundtrip <file> [-o keep_text.<ext>]
                                                binary -> SJSON -> binary; BYTE-EXACT or the named
                                                reasons it is not. Exit 0 only if byte-exact.
   python3 ffbv2.py layerunpack <layerdata.mlayer> [-d dir]
-                                               text layer container -> header.sjson, cell_<id>.sjson,
+                                               text layer container -> header.txt, cell_<id>.txt,
                                                order.txt (edit the cells, add cells, then pack).
   python3 ffbv2.py layerpack <dir> [-o layerdata.mlayer]
                                                rebuild the container; the cell table (offsets and
@@ -5698,7 +5707,7 @@ USAGE
   python3 ffbv2.py cellof <x> <z> [--level N]     which layer cell holds a position (default level 7)
   python3 ffbv2.py cellof <cell_id>              the level and bounds of a cell
   python3 ffbv2.py cellof <x> <z> --radius <sphereRadius>     picks the level from the radius
-  python3 ffbv2.py graphinfo <graph file or its .sjson> ... [--pins ffbv2_bakescan_pins.json]   plain or baked; constants of a baked graph and who reads them
+  python3 ffbv2.py graphinfo <graph file or its _text copy> ... [--pins ffbv2_bakescan_pins.json]   plain or baked; constants of a baked graph and who reads them
   python3 ffbv2.py unbake <baked graph object> [-o out]   its authored copy as a plain graph object
   python3 ffbv2.py graphset <baked graph> <const node id>=<value> | <node id>:<pin id>=<value> ... [--pins table] [-o out]   value edit in both halves
   python3 ffbv2.py graphset --test <bin_manifest> [--pins table] [--workers N]   replay the game's own twins through graphset
@@ -5707,9 +5716,9 @@ USAGE
   python3 ffbv2.py gpins <graph> <node id> --root <extraction folder>   a mesh node's shader pins: type, label, default, what feeds it
   python3 ffbv2.py gclone <graph> <node id> [--set Field=Value ...] [--replace] [-o out]   copies a node (and the constants feeding it) under new ids; --replace removes the original
   python3 ffbv2.py gexpose <graph> <node id> --root <extraction folder> [-o out]   adds a default-valued constant for each unfed shader pin
-  python3 ffbv2.py layeradd <unpacked layer dir> <entity.sjson> [--level N]
-  python3 ffbv2.py compile <file.sjson> --typed [--schema ffbv2_schema.json]
-  python3 ffbv2.py lint <file.sjson> [--text] [--ext mbucket] [--schema ffbv2_schema.json] [-o report.json]
+  python3 ffbv2.py layeradd <unpacked layer dir> <entity text file> [--level N]
+  python3 ffbv2.py compile <text file> --typed [--schema ffbv2_schema.json]
+  python3 ffbv2.py lint <text file> [--text] [--ext mbucket] [--schema ffbv2_schema.json] [-o report.json]
       --text: the file stays text (a layer cell from layerunpack): compare with the game's text files.
                                                check hand-written SJSON before compiling: every
                                                named field's value kind against what the game's
@@ -5720,7 +5729,7 @@ USAGE
   python3 ffbv2.py combine --name "Settings/" <id>
   python3 ffbv2.py combine --offset 1 <id>     the id of an entity's baked companion (LastLod = +1).
                                                the derived id built from a name and an id.
-  python3 ffbv2.py validate <file> [-o out.sjson]
+  python3 ffbv2.py validate <file> [-o out_text.<ext>]
                                                write the SJSON and prove it: walk closes, every
                                                stored entity is in the text, the text parses
                                                under a strict reader, and it equals the binary
@@ -5748,12 +5757,12 @@ if __name__ == '__main__':
         _out=None
         if '-o' in _args:
             _i=_args.index('-o'); _out=_args[_i+1]; _args=_args[:_i]+_args[_i+2:]
-        _r=dw_validate(_args[0], write=_out or (_args[0]+'.sjson'))
+        _r=dw_validate(_args[0], write=_out or _text_path(_args[0]))
         print(('PERFECT' if _r['perfect'] else 'NOT PERFECT (failed at: %s)'%_r['stage'])+'  '+_args[0])
         for _k,_v in _r['issues'].items(): print(f'  issue  {_k}: {_v}')
         for _m in _r['mismatches'][:20]: print(f'  detail {_m}')
         print('  info   '+', '.join(f'{_k}={_v}' for _k,_v in _r['info'].items()))
-        if _r['stage']!='walk': print(f"  sjson  -> {_out or (_args[0]+'.sjson')}")
+        if _r['stage']!='walk': print(f"  text   -> {_out or _text_path(_args[0])}")
         _sys.exit(0 if _r['perfect'] else 1)
     if len(_sys.argv)>=3 and _sys.argv[1]=='compile':
         _args=_sys.argv[2:]

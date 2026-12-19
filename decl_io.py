@@ -57,13 +57,21 @@ def read_format(buffer, offset, fmt):
     return list(unpack(f'<{count}{code}', buffer[offset:offset + size]))
 
 
+_RANGE = {'b': (-128, 127), 'B': (0, 255), 'h': (-32768, 32767), 'H': (0, 65535)}
+_STRUCT = {}
+
+
 def pack_format(fmt, values):
     code, count, _size = LAYOUTS[fmt]
     values = list(values[:count]) + [0] * max(0, count - len(values))
     if code != 'f':
-        low, high = {'b': (-128, 127), 'B': (0, 255), 'h': (-32768, 32767), 'H': (0, 65535)}[code]
+        low, high = _RANGE[code]
         values = [max(low, min(high, int(round(v)))) for v in values]
-    return pack(f'<{count}{code}', *values)
+    st = _STRUCT.get((count, code))
+    if st is None:
+        import struct
+        st = _STRUCT[(count, code)] = struct.Struct(f'<{count}{code}')
+    return st.pack(*values)
 
 
 def weight_scale(fmt):
@@ -136,6 +144,9 @@ def get_bone_weights(lod, raw_mesh_file):
     block = raw_mesh_file.read(lod.vertex_count * stride)
     if len(block) != lod.vertex_count * stride:
         raise Unsupported("vertex block is short")
+    fast = _bone_weights_at_once(block, lod.vertex_count, stride, we, ie)
+    if fast is not None:
+        return fast
     out = []
     for vi in range(lod.vertex_count):
         row = vi * stride
@@ -153,6 +164,49 @@ def get_bone_weights(lod, raw_mesh_file):
             for w, i in zip(weights, indices):
                 if w > 0.0:
                     combined[i] = combined.get(i, 0.0) + w
+        out.append(combined)
+    return out
+
+
+_NP_CODE = {'B': '<u1', 'b': '<i1', 'H': '<u2', 'h': '<i2', 'f': '<f4'}
+
+
+def _bone_weights_at_once(block, n, stride, we, ie):
+    """get_bone_weights' result read for all rows at once (each row's lanes are in the same places),
+    combined per vertex exactly as row by row. None: read row by row (a lane outside its row - so
+    the error is the same as always)."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    if n <= 0:
+        return []
+    for e in list(we) + list(ie):
+        code, count, size = LAYOUTS[e['format']]
+        if e['offset'] is None or e['offset'] < 0 or e['offset'] + size > stride:
+            return None
+    R = np.frombuffer(block, np.uint8, n * stride).reshape(n, stride)
+
+    def lanes(e):
+        code, count, size = LAYOUTS[e['format']]
+        return R[:, e['offset']:e['offset'] + size].copy().view(_NP_CODE[code]).reshape(n, count)
+    if we:
+        W = np.concatenate([lanes(e).astype(np.float64) / weight_scale(e['format']) for e in we], axis=1)
+    if ie:
+        I = np.concatenate([lanes(e).astype(np.int64) for e in ie], axis=1)
+    out = []
+    if not we:
+        if ie and I.shape[1]:
+            out = [{i: 1.0} for i in I[:, 0].tolist()]
+        else:
+            out = [{} for _ in range(n)]
+        return out
+    k = min(W.shape[1], I.shape[1]) if ie else 0
+    for wr, ir in zip(W[:, :k].tolist(), (I[:, :k] if ie else np.zeros((n, 0), np.int64)).tolist()):
+        combined = {}
+        for w, i in zip(wr, ir):
+            if w > 0.0:
+                combined[i] = combined.get(i, 0.0) + w
         out.append(combined)
     return out
 
@@ -261,6 +315,7 @@ def write_vertices(file, mesh, lod_index=0):
     by_index = order is None and len(data.vertices) == n_src and src_li == lod_index
 
     out = []
+    _cap_once = None                           # (the object's weight cap: the same for every vertex)
     for vi, v in enumerate(data.vertices):
         si = None
         if order is not None:
@@ -296,8 +351,9 @@ def write_vertices(file, mesh, lod_index=0):
                 raise Exception(
                     f"'{mesh.name}' LOD{lod_index} has vertices with no bone weights. "
                     f"Assign bone weights to all vertices before exporting.")
-            cap = max_weights(mesh, obj) if we else 1
-            cap = min(cap, capacity_all) if we else 1
+            if _cap_once is None:
+                _cap_once = min(max_weights(mesh, obj), capacity_all) if we else 1
+            cap = _cap_once
             norm = BME.normalize_weights(raw, cap)
             if wscale == 255:
                 pairs = BME.encode_weights_u8(norm)
@@ -328,6 +384,274 @@ def write_vertices(file, mesh, lod_index=0):
                     row[e['offset']:e['offset'] + len(pk)] = pk
         out.append(bytes(row))
     file.write(b"".join(out))
+
+
+# ---- the whole row from the declaration (both streams) -------------------------------------------------
+# Checked on every model of the game (amt_mmb_format_scan, Dec 2026: 98,210 meshes in 75,304 files): the
+# declaration fills both rows exactly in all of them, the position is always stream 0's first element,
+# and colour and UV sets come in set order. Normals are int8 x4 (format 61) or float x3 (6); tangents
+# int8 x4 (61) or float x4 (5); colours u8 x4 (14); UVs int16 x2 (19) - divided by the mesh's divisor
+# for that set (32767 or 4096) - or float x2 (8, divisor 0). The sizes the older code went by didn't
+# say where an element is: ~8,250 game models (a tenth of the game: every "_lastlod", which has no
+# tangent, older meshes with float UVs or several colour sets) had normals, UVs or colours read from
+# the wrong bytes.
+UV_FORMATS = (8, 19)
+
+
+def layout(mesh):
+    """{'position', 'normal', 'tangent', 'colours' [by set], 'uvs' [by set]} from the declaration, or
+    None when it can't describe both rows (no declaration, a format not in the table, rows not
+    filled): then the older code reads the mesh as before."""
+    cached = getattr(mesh, "_amt_layout", False)
+    if cached is not False:
+        return cached
+    out = None
+    try:
+        el = vertex_elements(mesh)
+        ok = bool(el) and all(e['format'] in LAYOUTS and e['offset'] is not None for e in el)
+        if ok:
+            for st, stride in ((0, mesh.vertex_stride), (1, mesh.normals_stride)):
+                if sum(LAYOUTS[e['format']][2] for e in el if e['stream'] == st) != stride:
+                    ok = False
+        pos = [e for e in el if e['semantic'] == 0 and e['stream'] == 0]
+        nrm = [e for e in el if e['semantic'] == 4 and e['stream'] == 1]
+        tan = [e for e in el if e['semantic'] == 5 and e['stream'] == 1]
+        col = sorted((e for e in el if e['semantic'] == 8 and e['stream'] == 1), key=lambda e: e['set'])
+        uvs = sorted((e for e in el if e['semantic'] == 7 and e['stream'] == 1), key=lambda e: e['set'])
+        if ok and len(pos) == 1 and pos[0]['format'] in (5, 6, 11) and pos[0]['offset'] == 0 \
+                and len(nrm) <= 1 and all(e['format'] in (6, 61) for e in nrm) \
+                and len(tan) <= 1 and all(e['format'] in (5, 61) for e in tan) \
+                and all(e['format'] == 14 for e in col) and all(e['format'] in UV_FORMATS for e in uvs):
+            out = {'position': pos[0], 'normal': nrm[0] if nrm else None, 'tangent': tan[0] if tan else None,
+                   'colours': col, 'uvs': uvs}
+    except Exception:                          # noqa: BLE001
+        out = None
+    try:
+        mesh._amt_layout = out
+    except AttributeError:
+        pass
+    return out
+
+
+def apply_layout(mesh):
+    """After a mesh header is read: the counts and types the rest of the tool goes by, taken from the
+    declaration (position type, normal type, colour sets, UV sets) instead of guessed from sizes."""
+    mesh._amt_layout = False
+    mesh._amt_elements = None
+    L = layout(mesh)
+    if L is None:
+        return False
+    mesh.position_type = 0 if L['position']['format'] == 11 else 1
+    if L['normal'] is not None:
+        mesh.normal_type = 0 if L['normal']['format'] == 61 else 1
+    mesh.color_count = len(L['colours'])
+    mesh.color_in_normals = bool(L['colours'])
+    mesh.uv_count = len(L['uvs'])
+    return True
+
+
+def uv_divisor(mesh, set_index):
+    divs = getattr(mesh, 'uv_divisors', None)
+    return divs[set_index] if divs is not None and set_index < len(divs) else None
+
+
+def uv_encoding(mesh, set_index, rows=None):
+    """'float32', 'wide' (int16 / 4096) or 'int16_norm' (int16 / 32767) for one UV set: from its format
+    and divisor. A mesh with no divisor for the set (v11, a handful of others) falls back to the older
+    probe of the values themselves ('compact' or 'int16_norm'). `rows`: (n, stride) uint8 array."""
+    import numpy as np
+    e = layout(mesh)['uvs'][set_index]
+    if e['format'] == 8:
+        return 'float32'
+    d = uv_divisor(mesh, set_index)
+    if d == 4096.0:
+        return 'wide'
+    if d == 32767.0:
+        return 'int16_norm'
+    if rows is not None and len(rows):
+        v = rows[:, e['offset']:e['offset'] + 4].copy().view('<i2').astype(np.int32)
+        if not bool((np.abs(v) > 8191).any()):
+            return 'compact'
+    return 'int16_norm'
+
+
+def _rows1(lod, raw_mesh_file):
+    import numpy as np
+    stride = lod.parent_mesh.normals_stride
+    n = lod.vertex_count
+    raw_mesh_file.seek(lod.vertex_data_offset_b)
+    b = raw_mesh_file.read(n * stride)
+    if len(b) < n * stride:
+        b += bytes(n * stride - len(b))
+    return np.frombuffer(b, np.uint8).reshape(n, stride) if n else np.zeros((0, stride), np.uint8)
+
+
+def _lanes(R, e):
+    code, count, size = LAYOUTS[e['format']]
+    return R[:, e['offset']:e['offset'] + size].copy().view(_NP_CODE[code]).reshape(len(R), count)
+
+
+def read_normals(lod, raw_mesh_file):
+    """get_normals() from the declaration: the same vectors and flags the older code made, read from
+    where the normal really is."""
+    import numpy as np
+    from mathutils import Vector
+    L = layout(lod.parent_mesh)
+    e = L['normal']
+    if e is None:
+        lod._all_w_zero, lod._tangent_space = False, False
+        return [Vector((0.0, 0.0, 1.0))] * lod.vertex_count
+    R = _rows1(lod, raw_mesh_file)
+    out = []
+    if e['format'] == 61:
+        b = _lanes(R, e).astype(np.int64)
+        xyz = b[:, :3] / 127.0
+        w = b[:, 3]
+        lod._all_w_zero = not bool((w != 0).any())
+        rx_min = float(xyz[:, 0].min()) if len(xyz) else 1.0
+        for x, y, z in zip((-xyz[:, 0] * w).tolist(), (xyz[:, 1] * w).tolist(), (xyz[:, 2] * w).tolist()):
+            v = Vector((x, y, z)).normalized()
+            v.negate()
+            out.append(v)
+    else:
+        F = _lanes(R, e).astype(np.float64)
+        lod._all_w_zero = False
+        rx_min = float(F[:, 0].min()) if len(F) else 1.0
+        for x, y, z in zip((-F[:, 0]).tolist(), F[:, 1].tolist(), F[:, 2].tolist()):
+            out.append(Vector((x, y, z)).normalized())
+    lod._tangent_space = min(1.0, rx_min) > -0.05
+    return out
+
+
+def read_uvs(lod, raw_mesh_file, index=0):
+    import numpy as np
+    L = layout(lod.parent_mesh)
+    if index >= len(L['uvs']):
+        return [(0.0, 0.0)] * lod.vertex_count
+    e = L['uvs'][index]
+    R = _rows1(lod, raw_mesh_file)
+    enc = uv_encoding(lod.parent_mesh, index, R)
+    if enc == 'float32':
+        V = _lanes(R, e).astype(np.float64)
+    elif enc == 'wide':
+        V = _lanes(R, e).astype(np.float64) / 4096.0
+    elif enc == 'compact':
+        V = (R[:, e['offset']:e['offset'] + 4].copy().view('<u2').astype(np.int64) % 4096) / 4095.0
+    else:
+        V = _lanes(R, e).astype(np.float64) / 32767.0
+    if not hasattr(lod, 'last_uv_encodings'):
+        lod.last_uv_encodings = {}
+    lod.last_uv_encodings[index] = {'float32': 'Float32', 'wide': 'Wide', 'compact': 'Compact'}.get(enc, 'Int16')
+    return list(zip(V[:, 0].tolist(), V[:, 1].tolist())) if len(V) else []
+
+
+def read_colours(lod, raw_mesh_file, index=0):
+    L = layout(lod.parent_mesh)
+    if index >= len(L['colours']):
+        return [(1.0, 1.0, 1.0, 1.0)] * lod.vertex_count
+    R = _rows1(lod, raw_mesh_file)
+    C = R[:, L['colours'][index]['offset']:L['colours'][index]['offset'] + 4].astype(float) / 255.0
+    return [tuple(r) for r in C.tolist()]
+
+
+def _source_rows1(mesh, lod_index, stride):
+    """The LOD's second-stream rows as the source file has them (as _source_rows, for stream 1)."""
+    SWOMT = bpy.context.scene.SWOMT
+    lod = mesh.lods[lod_index]
+    fo = getattr(lod, "lod_field_offset", 0)
+    with open(SWOMT.AssetPath, 'rb') as f:
+        data = f.read()
+    try:
+        count = unpack('<I', data[lod.start_offset:lod.start_offset + 4])[0]
+        data_offset = unpack('<I', data[lod.data_offset_file_pos:lod.data_offset_file_pos + 4])[0]
+        vob = unpack('<I', data[lod.start_offset + fo + 16:lod.start_offset + fo + 20])[0]
+        higher = sum(unpack('<I', data[mesh.lods[li].data_offset_file_pos + 4:mesh.lods[li].data_offset_file_pos + 8])[0]
+                     for li in range(lod_index + 1, len(mesh.lods)))
+    except Exception as e:                     # noqa: BLE001
+        raise Unsupported(f"source rows not readable: {e}")
+    start = data_offset + vob - higher
+    end = start + count * stride
+    if start < 0 or end > len(data) or count > 50_000_000:
+        raise Unsupported("source rows are outside the file")
+    block = data[start:end]
+    return [block[i * stride:(i + 1) * stride] for i in range(count)]
+
+
+def write_second_stream(f, mesh, lod, pres_li, data, bm, NTB, all_uvs, export_uvs, rows_ok, export_colours):
+    """The LOD's second-stream rows, each element where the declaration puts it. Bytes this writer
+    doesn't set (another element, a spare lane) come from the vertex's source row while the file
+    still holds what the object was read from, else are 0."""
+    import numpy as np
+    L = layout(mesh)
+    ns = mesh.normals_stride
+    try:
+        rows = _source_rows1(mesh, pres_li, ns) if rows_ok else []
+    except (Unsupported, OSError, ValueError):
+        rows = []
+    n_src = len(rows)
+    same_count = rows_ok and len(data.vertices) == lod.vertex_count
+    attr = data.attributes.get("mmb_vertex_order")
+    order = [attr.data[i].value for i in range(len(data.vertices))] if attr is not None else None
+    src_arr = np.frombuffer(b"".join(rows), np.uint8).reshape(n_src, ns) if n_src else None
+    encs = [uv_encoding(mesh, i, src_arr) for i in range(len(L['uvs']))]
+    col_layers = [bm.verts.layers.float_color.get(f"Color_{e['set']}") for e in L['colours']]
+    # (a vertex no face uses has no loop to take a normal or UVs from: its source row keeps them)
+    lv = np.empty(len(data.loops), np.int64)
+    data.loops.foreach_get("vertex_index", lv)
+    in_face = np.zeros(len(data.vertices), bool)
+    in_face[lv] = True
+
+    def i8(v):
+        return max(-127, min(127, int(round(v * 127))))
+    out = []
+    for vi, v in enumerate(data.vertices):
+        si = order[vi] if order is not None else vi
+        si = si if (0 <= si < n_src) else None
+        row = bytearray(rows[si]) if si is not None else bytearray(ns)
+        normal, tangent, flip = NTB[v.index]
+        if si is not None and not in_face[v.index]:
+            out.append(bytes(row))
+            continue
+        for ci, e in enumerate(L['colours']):
+            if export_colours or si is None:
+                layer = col_layers[ci]
+                if layer is not None:
+                    c = bm.verts[v.index][layer]
+                    row[e['offset']:e['offset'] + 4] = bytes(max(0, min(255, int(x * 255))) for x in c[:4])
+        e = L['normal']
+        if e is not None:
+            if e['format'] == 61:
+                w = unpack('<b', bytes(row[e['offset'] + 3:e['offset'] + 4]))[0] if (same_count and si is not None) else -1
+                row[e['offset']:e['offset'] + 4] = pack_format(61, [i8(-normal[0]), i8(normal[1]), i8(normal[2]), w])
+            else:
+                row[e['offset']:e['offset'] + 12] = pack_format(6, [-normal[0], normal[1], normal[2]])
+        e = L['tangent']
+        if e is not None:
+            if e['format'] == 61:
+                if not (same_count and si is not None):
+                    row[e['offset']:e['offset'] + 4] = pack_format(
+                        61, [i8(-tangent[0]), i8(tangent[1]), i8(tangent[2]), 127 if flip >= 0 else -127])
+            else:
+                row[e['offset']:e['offset'] + 16] = pack_format(5, [-tangent[0], tangent[1], tangent[2], flip])
+        if export_uvs or si is None:
+            for ui, e in enumerate(L['uvs']):
+                if ui >= len(all_uvs):
+                    continue
+                u, w_ = all_uvs[ui][v.index]
+                enc = encs[ui]
+                if enc == 'float32':
+                    b = pack_format(8, [u, w_])
+                elif enc == 'wide':
+                    b = pack_format(19, [max(-32767, min(32767, round(u * 4096.0))), max(-32767, min(32767, round(w_ * 4096.0)))])
+                elif enc == 'compact':
+                    b = pack('<HH', max(0, min(4095, int(round(max(0.0, min(1.0, u)) * 4095)))),
+                             max(0, min(4095, int(round(max(0.0, min(1.0, w_)) * 4095)))))
+                else:
+                    b = pack_format(19, [round(max(-1.0, min(1.0, u)) * 32767), round(max(-1.0, min(1.0, w_)) * 32767)])
+                row[e['offset']:e['offset'] + len(b)] = b
+        out.append(bytes(row))
+    f.write(b"".join(out))
+    stats["decl_write1"] = stats.get("decl_write1", 0) + 1
 
 
 # ---- hooking in ------------------------------------------------------------------------------------
@@ -372,7 +696,32 @@ def install():
         except Unsupported:
             return legacy_max(mesh)
 
+    legacy_normals, legacy_uvs, legacy_colours, legacy_parse = LOD.get_normals, LOD.get_uvs, LOD.get_color, \
+        P.SkeletalMeshAsset.Mesh.parse
+
+    def parse(self, f):
+        r = legacy_parse(self, f)
+        apply_layout(self)
+        return r
+
+    def normals(self, raw_mesh_file):
+        if layout(self.parent_mesh) is None:
+            return legacy_normals(self, raw_mesh_file)
+        return read_normals(self, raw_mesh_file)
+
+    def uvs(self, raw_mesh_file, index=0):
+        if layout(self.parent_mesh) is None:
+            return legacy_uvs(self, raw_mesh_file, index)
+        return read_uvs(self, raw_mesh_file, index)
+
+    def colours(self, raw_mesh_file, index=0):
+        if layout(self.parent_mesh) is None:
+            return legacy_colours(self, raw_mesh_file, index)
+        return read_colours(self, raw_mesh_file, index)
+
     Mesh = P.SkeletalMeshAsset.Mesh
+    Mesh.parse = parse
+    LOD.get_normals, LOD.get_uvs, LOD.get_color = normals, uvs, colours
     Mesh.vertex_elements = property(vertex_elements)
     Mesh.elements = lambda self, semantic, stream=None, semantic_set=None: [
         e for e in vertex_elements(self) if e['semantic'] == semantic

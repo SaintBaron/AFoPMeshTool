@@ -76,18 +76,45 @@ def build_meshlets(positions, triangles, max_verts=MAX_VERTS, max_tris=MAX_TRIS)
     """-> [(vertex indices of the LOD, triangles as indices into that list)]. Grows each cluster
     along shared vertices first, then carries on with the nearest unused triangle (Z-order of the
     triangle centres) until it holds 64 vertices or 64 triangles. Every triangle lands in exactly
-    one cluster, in the winding it came in."""
+    one cluster, in the winding it came in.
+
+    The triangles next to a cluster are taken newest first: those round the last triangle's third
+    vertex, last to first, then its second's, then its first's, then the triangle before... Kept as
+    one cursor per vertex visited (not a copy of its triangle list each time), and a triangle once
+    used is stepped over for good (each vertex's list links every used triangle to the nearest
+    unused one before it), so a vertex shared by thousands of triangles - a fan's hub - costs no
+    more than any other. The clusters are the same as walking full copies."""
     P = np.asarray(positions, dtype=np.float64)
     T = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
     M = len(T)
     if M == 0:
         return []
-    tris = [tuple(int(x) for x in t) for t in T]
-    order = _morton_order((P[T[:, 0]] + P[T[:, 1]] + P[T[:, 2]]) / 3.0)
-    v2t = {}
-    for ti, t in enumerate(tris):
-        for v in t:
-            v2t.setdefault(v, []).append(ti)
+    Tl = T.reshape(-1).tolist()                # (triangle ti's corners: Tl[3*ti:3*ti+3])
+    order = _morton_order((P[T[:, 0]] + P[T[:, 1]] + P[T[:, 2]]) / 3.0).tolist()
+    # each vertex's triangles, in triangle order (a triangle naming a vertex twice is there twice),
+    # as one flat list: vertex v's run is flat[lo[v]:hi[v]]
+    flat_v = T.reshape(-1)
+    srt = np.argsort(flat_v, kind="stable")
+    tri_of = (srt // 3).tolist()
+    where = np.empty(3 * M, np.int64)
+    where[srt] = np.arange(3 * M)
+    sv = flat_v[srt]
+    first = np.ones(3 * M, bool)
+    first[1:] = sv[1:] != sv[:-1]
+    starts = np.nonzero(first)[0]
+    ends = np.append(starts[1:], 3 * M)
+    nv = int(sv[-1]) + 1
+    lo_a = np.zeros(nv, np.int64)
+    hi_a = np.zeros(nv, np.int64)
+    lo_a[sv[starts]] = starts
+    hi_a[sv[starts]] = ends - 1                # (the last index of the run)
+    lo, top = lo_a.tolist(), hi_a.tolist()
+    run_lo = np.repeat(starts, ends - starts)
+    w3 = where.reshape(-1, 3)
+    kill_to = np.where(w3 - 1 >= run_lo[w3], w3 - 1, -1)     # (a used corner links to the one before it in its run)
+    c_at, c_to = w3.reshape(-1).tolist(), kill_to.reshape(-1).tolist()
+    link = list(range(3 * M))                 # (alive: itself; used: towards the unused one before it, -1 none)
+
     used = bytearray(M)
     ptr = 0
     left = M
@@ -99,29 +126,50 @@ def build_meshlets(positions, triangles, max_verts=MAX_VERTS, max_tris=MAX_TRIS)
             break
         mverts = {}
         mtris = []
-        frontier = []
+        f_lo, f_at = [], []                    # (the frontier: per vertex visited, its run's start and the next index to look at)
 
         def attach(ti):
-            t = tris[ti]
-            for v in t:
-                if v not in mverts:
-                    mverts[v] = len(mverts)
+            k = 3 * ti
+            a, b, c = Tl[k], Tl[k + 1], Tl[k + 2]
+            if a not in mverts:
+                mverts[a] = len(mverts)
+            if b not in mverts:
+                mverts[b] = len(mverts)
+            if c not in mverts:
+                mverts[c] = len(mverts)
             mtris.append(ti)
             used[ti] = 1
-            for v in t:
-                for nt in v2t[v]:
-                    if not used[nt]:
-                        frontier.append(nt)
+            link[c_at[k]] = c_to[k]
+            link[c_at[k + 1]] = c_to[k + 1]
+            link[c_at[k + 2]] = c_to[k + 2]
+            f_lo.extend((lo[a], lo[b], lo[c]))
+            f_at.extend((top[a], top[b], top[c]))
 
-        attach(int(order[ptr]))
+        attach(order[ptr])
         left -= 1
         while len(mtris) < max_tris and len(mverts) < max_verts:
             added = False
-            while frontier:
-                ti = frontier.pop()
-                if used[ti]:
+            while f_lo:
+                j = f_at[-1]
+                if j >= 0 and link[j] != j:    # (stepped over: used triangles, to the nearest unused one)
+                    r = j
+                    while r >= 0 and link[r] != r:
+                        r = link[r]
+                    while j >= 0 and link[j] != j:
+                        nxt = link[j]
+                        link[j] = r
+                        j = nxt
+                    j = r
+                if j < f_lo[-1]:
+                    f_lo.pop()
+                    f_at.pop()
                     continue
-                if len(mverts) + sum(1 for v in set(tris[ti]) if v not in mverts) > max_verts:
+                f_at[-1] = j - 1
+                ti = tri_of[j]
+                k = 3 * ti
+                a, b, c = Tl[k], Tl[k + 1], Tl[k + 2]
+                extra = (a not in mverts) + (b not in mverts and b != a) + (c not in mverts and c != a and c != b)
+                if len(mverts) + extra > max_verts:
                     continue
                 attach(ti)
                 left -= 1
@@ -133,13 +181,12 @@ def build_meshlets(positions, triangles, max_verts=MAX_VERTS, max_tris=MAX_TRIS)
                 ptr += 1
             if ptr >= M:
                 break
-            ti = int(order[ptr])
-            if len(mverts) + sum(1 for v in set(tris[ti]) if v not in mverts) > max_verts:
+            ti = order[ptr]
+            if len(mverts) + sum(1 for v in set(Tl[3 * ti:3 * ti + 3]) if v not in mverts) > max_verts:
                 break
             attach(ti)
             left -= 1
-        vlist = list(mverts)
-        out.append((vlist, [(mverts[tris[ti][0]], mverts[tris[ti][1]], mverts[tris[ti][2]]) for ti in mtris]))
+        out.append((list(mverts), [(mverts[Tl[3 * ti]], mverts[Tl[3 * ti + 1]], mverts[Tl[3 * ti + 2]]) for ti in mtris]))
     return out
 
 
@@ -338,8 +385,13 @@ def decode_section(block, desc, vs, pos_size=8):
             "second": second, "triangles": tris, "clusters": clusters, "ns": ns}
 
 
-def check_section(enc, positions, triangles, tol):
-    """Raises ValueError unless `enc` decodes to the same triangles (as positions) within `tol`."""
+def check_section(enc, positions, triangles, tol, stream0=None, vs=0, stream1=None, ns=0, pos_size=8,
+                  vertex_bone=None, bone_count=None):
+    """Raises ValueError unless `enc` decodes to the same triangles (as positions) within `tol`.
+    Given the source streams (as passed to encode_section), every byte copied from them is checked
+    too, in cluster vertex order: what follows the position in the first stream, and the whole of the
+    second. Given vertex_bone (skinned), each cluster's bone slot is worked out again and checked,
+    and kept below bone_count when that is given. The message names the cluster, stream and field."""
     n = enc["count"]
     f2 = n * 32
     f3 = f2 + enc["verts"] * enc["pos_stride"]
@@ -369,4 +421,59 @@ def check_section(enc, positions, triangles, tol):
             raise ValueError("a cluster's sphere doesn't hold its vertices")
         if c["cull"]["flags"] & FLAG_BOX and (np.abs(pts - np.asarray(c["cull"]["centre"])).max(0) > np.asarray(c["cull"]["box"]) * 1.0005 + 1e-9).any():
             raise ValueError("a cluster's box doesn't hold its vertices")
+    if stream0 is not None or stream1 is not None or vertex_bone is not None:
+        _check_copied(enc, dec, stream0, vs, stream1, ns, pos_size, vertex_bone, bone_count)
     return dec
+
+
+def _check_copied(enc, dec, stream0, vs, stream1, ns, pos_size, vertex_bone, bone_count):
+    order = np.asarray(enc["order"], np.int64)
+    pay = max(0, vs - pos_size)
+    where = []                                   # (cluster of each cluster vertex)
+    for i, c in enumerate(dec["clusters"]):
+        where += [i] * c["verts"]
+
+    def first_bad(got, want, stride):
+        bad = np.nonzero((got != want).any(1))[0]
+        if not len(bad):
+            return None
+        k = int(bad[0])
+        b = int(np.nonzero(got[k] != want[k])[0][0])
+        return k, b
+    if stream0 is not None and pay:
+        s0 = np.frombuffer(bytes(stream0), np.uint8).reshape(-1, vs)
+        got = np.frombuffer(b"".join(dec["payload"]), np.uint8).reshape(-1, pay)
+        hit = first_bad(got, s0[order, pos_size:], pay)
+        if hit:
+            k, b = hit
+            raise ValueError("cluster %d, first stream: vertex %d (LOD vertex %d) byte %d after the position "
+                             "isn't the source's" % (where[k], k, int(order[k]), b))
+    if stream1 is not None and ns:
+        if enc["ns"] != ns or dec["ns"] != ns:
+            raise ValueError("second stream: %d bytes a vertex, the source has %d" % (dec["ns"], ns))
+        s1 = np.frombuffer(bytes(stream1), np.uint8).reshape(-1, ns)
+        got = np.frombuffer(b"".join(dec["second"]), np.uint8).reshape(-1, ns)
+        hit = first_bad(got, s1[order], ns)
+        if hit:
+            k, b = hit
+            raise ValueError("cluster %d, second stream: vertex %d (LOD vertex %d) byte %d isn't the source's"
+                             % (where[k], k, int(order[k]), b))
+    skinned = vertex_bone is not None
+    vb = np.asarray(vertex_bone, np.int64) if skinned else None
+    for i, c in enumerate(dec["clusters"]):
+        cu = c["cull"]
+        if skinned:
+            b = vb[order[c["first_vert"]:c["first_vert"] + c["verts"]]]
+            b = b[b >= 0]
+            want = int(np.bincount(b).argmax()) if len(b) else 0
+            if cu["y"] != want:
+                raise ValueError("cluster %d, culling record: bone slot %d, the cluster's vertices are "
+                                 "mostly on slot %d" % (i, cu["y"], want))
+            if bone_count is not None and not 0 <= cu["y"] < max(1, int(bone_count)):
+                raise ValueError("cluster %d, culling record: bone slot %d, the mesh has %d"
+                                 % (i, cu["y"], bone_count))
+            if cu["z"] != 0 or cu["flags"] != (FLAG_FRUSTUM | FLAG_OCCLUSION):
+                raise ValueError("cluster %d, culling record: a skinned cluster's third word or flags are off" % i)
+        else:
+            if cu["y"] != 0 or cu["flags"] != (FLAG_FRUSTUM | FLAG_OCCLUSION | FLAG_BOX):
+                raise ValueError("cluster %d, culling record: a static cluster's second word or flags are off" % i)

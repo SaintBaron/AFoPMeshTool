@@ -10,6 +10,7 @@ semantic hints.
 
 from __future__ import annotations
 
+import collections
 import os
 from pathlib import PurePosixPath
 import re
@@ -310,7 +311,7 @@ def banshee_pattern_bindings(data):
     coat textures, so no character-name profile is required.
     """
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     candidates = []
@@ -411,7 +412,7 @@ def banshee_pattern_bindings(data):
 def _connected_material_constants(data, shader_prefixes, pin_ids):
     """Return connected native constants by material name and shader pin."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -464,7 +465,7 @@ def _connected_material_constants(data, shader_prefixes, pin_ids):
 def _connected_material_textures(data):
     """Return DDS constants connected directly to each decoded material node."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -521,7 +522,7 @@ def _connected_material_textures(data):
 def _connected_material_alpha_textures(data):
     """Return dedicated surface-opacity textures connected to material nodes."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -600,7 +601,7 @@ def _connected_material_alpha_textures(data):
 def _connected_material_role_textures(data, shader_role_pins=None):
     """Return exact D/N/M bindings using authored shader sampler pins."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -666,7 +667,7 @@ def _connected_material_role_textures(data, shader_role_pins=None):
 def _compound_instance_texture_inputs(data):
     """Return texture values connected to exposed pins of compound instances."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -730,7 +731,7 @@ def _forwarded_compound_role_textures(
         if not forwarded:
             continue
         try:
-            tree = _bv2_plain(_Bv2Decoder(compound_data).root())
+            tree = _bv2_tree(compound_data)
         except (IndexError, KeyError, TypeError, ValueError):
             continue
 
@@ -842,7 +843,7 @@ def _compound_input_default_values(node):
 def _compound_instance_constant_inputs(data):
     """Return authored constants connected to exposed compound-instance pins."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -905,7 +906,7 @@ def _forwarded_compound_parameters(
         if not forwarded:
             continue
         try:
-            tree = _bv2_plain(_Bv2Decoder(compound_data).root())
+            tree = _bv2_tree(compound_data)
         except (IndexError, KeyError, TypeError, ValueError):
             continue
 
@@ -984,7 +985,7 @@ def _connected_material_parameters(data, shader_parameter_pins=None):
     if not shader_parameter_pins:
         return {}
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     result = {}
@@ -1096,7 +1097,7 @@ def _wildlife_bio_parameters(data):
 def _wildlife_compound_bio_interface(data):
     """Map exposed compound pins to Wildlife Skin Bio inputs per material."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
     bio_pins = {186, 187, 188, 205, 400}
@@ -1157,7 +1158,7 @@ def _wildlife_compound_bio_interface(data):
 def _forwarded_wildlife_bio_parameters(data, compound_sources=None):
     """Decode Wildlife Bio Colors forwarded through a wrapper compound."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return {}
 
@@ -1271,7 +1272,42 @@ def _medusa_bio_parameters(data):
     return result
 
 
+_TREES = collections.OrderedDict()           # (bytes digest) -> decoded tree: one import asks for the same
+_POOLS = collections.OrderedDict()           # graph's tree and strings a dozen times [AFoP Mesh Tool]
+
+
+def _digest(data):
+    import hashlib
+    return len(data), hashlib.blake2b(bytes(data), digest_size=20).digest()
+
+
+def _bv2_tree(data):
+    """The decoded tree of BV2 bytes, decoded once per content (the readers only read it)."""
+    k = _digest(data)
+    hit = _TREES.get(k)
+    if hit is None:
+        hit = _bv2_plain(_Bv2Decoder(data).root())
+        _TREES[k] = hit
+        while len(_TREES) > 24:
+            _TREES.popitem(last=False)
+    else:
+        _TREES.move_to_end(k)
+    return hit
+
+
 def _pool_strings(data):
+    k = _digest(data)
+    hit = _POOLS.get(k)
+    if hit is None:
+        hit = _POOLS[k] = tuple(_pool_strings_read(data))
+        while len(_POOLS) > 48:
+            _POOLS.popitem(last=False)
+    else:
+        _POOLS.move_to_end(k)
+    return list(hit)
+
+
+def _pool_strings_read(data):
     """Return printable, NUL-terminated strings in their serialized order."""
     strings = []
     index = 0
@@ -1489,7 +1525,7 @@ def _looks_like_material_name(value):
 def _decoded_graph_materials(data):
     """Recover unambiguous material shaders from decoded prefab mesh nodes."""
     try:
-        tree = _bv2_plain(_Bv2Decoder(data).root())
+        tree = _bv2_tree(data)
     except (IndexError, KeyError, TypeError, ValueError):
         return []
     by_name = {}
@@ -2133,6 +2169,18 @@ def material_bindings(
                 role = _classify_texture(path)
                 if role in {"d", "n", "m"}:
                     direct_roles.setdefault(role, path)
+        # a texture wired to one of this material's other inputs (a wrinkle map, an extend normal,
+        # a detail normal) is that input's, never a stand-in for its colour, normal or mask
+        wired_elsewhere = {
+            str(path).casefold() for role, path in direct_roles.items()
+            if role.startswith("aux:") and path
+        }
+        if diffuse and diffuse.casefold() in wired_elsewhere:
+            diffuse = None
+        if normal and normal.casefold() in wired_elsewhere:
+            normal = None
+        if mask and mask.casefold() in wired_elsewhere:
+            mask = None
         diffuse = direct_roles.get("d", diffuse)
         normal = direct_roles.get("n", normal)
         mask = direct_roles.get("m", mask)

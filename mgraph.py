@@ -79,6 +79,21 @@ def norm(path):
     return (path or "").replace("\\", "/").strip().lower()
 
 
+# Files the tool keeps a .bak of when it replaces them: a '<name>.<ext>.bak' opens as a <ext> file and
+# stands for '<name>.<ext>' - its model, its game path, where its edits are written. The .bak itself is
+# never written to.
+BAK_TYPES = (".mmb", ".mgraphobject", ".mcompoundnode", ".anim", ".mreflex", ".juice", ".mcloth")
+
+
+def real_of_bak(path):
+    """'x.mgraphobject.bak' -> 'x.mgraphobject' (the file it is a backup of); any other path as it is."""
+    p = path or ""
+    if p.lower().endswith(".bak") and p[:-4].lower().endswith(BAK_TYPES):
+        return p[:-4]
+    return path
+
+
+
 def strip_mod(stem):
     """'head_MOD' / 'head_MOD2' -> 'head'."""
     m = _MOD_RE.match(stem or "")
@@ -87,7 +102,7 @@ def strip_mod(stem):
 
 def model_stem(path):
     """The model a path names, as the graph would: file stem without any _MOD suffix, lower case."""
-    return strip_mod(os.path.splitext(os.path.basename((path or "").replace("\\", "/")))[0]).lower()
+    return strip_mod(os.path.splitext(os.path.basename(real_of_bak(path or "").replace("\\", "/")))[0]).lower()
 
 
 def is_text_file(path):
@@ -101,22 +116,11 @@ def is_text_file(path):
     return not head.startswith(b"\xffBV2")
 
 
-def _mod_name(path, i=0):
-    stem, ext = os.path.splitext(path)
-    return f"{stem}_MOD{i or ''}{ext}"
-
 
 def text_path(path, overwrite=False):
-    """Where a graph's edits are written - always a .mgraphobject holding SJSON text:
-      * a text graph: over itself;
-      * a binary graph, with 'Overwrite existing file': in its place (a .bak of the binary kept);
-      * a binary graph otherwise: a new '<name>_MOD.mgraphobject' next to it, as the tool does for
-        .mmb files (an existing _MOD text graph is reused; _MOD1, _MOD2... past binary ones)."""
-    return path                                # (always in place now; the replaced file is kept as .bak)
-    i = 0
-    while os.path.isfile(_mod_name(path, i)) and not is_text_file(_mod_name(path, i)):
-        i += 1
-    return _mod_name(path, i)
+    """Where a graph's edits are written - always a .mgraphobject holding SJSON text, in the graph's
+    place (the replaced file kept once as .bak); a .bak's edits go to the file it backs up."""
+    return real_of_bak(path)                   # (always in place now - a .bak's edits go to the file it backs up)
 
 
 def working_path(path):
@@ -343,6 +347,30 @@ class GraphFile:
         self.out = text_path(self.path)
         self.doc = doc
         self.dirty = False
+        self._remember(self.path, raw)
+
+    def _remember(self, path, data):
+        """What a file held when this graph last read or wrote it (its SHA-256), and its stat."""
+        import hashlib
+        if not hasattr(self, "_seen"):
+            self._seen = {}
+        self._seen[os.path.normcase(os.path.abspath(path))] = hashlib.sha256(data).hexdigest()
+        try:
+            st = os.stat(path)
+            self.stat = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            self.stat = None
+
+    def changed_on_disk(self, path=None):
+        """Whether a file this graph read or wrote holds something else now (another editor, a tool,
+        a restore). A file it never saw isn't 'changed'."""
+        import hashlib
+        p = os.path.normcase(os.path.abspath(path or self.path))
+        known = getattr(self, "_seen", {}).get(p)
+        if known is None or not os.path.isfile(p):
+            return False
+        with open(p, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest() != known
 
     def data(self):
         """The SJSON text as it would be written now (bytes)."""
@@ -371,6 +399,10 @@ class GraphFile:
         data = self.data()
         self.validate_text(data.decode("utf-8", "surrogateescape"))
         path = path or text_path(self.path, overwrite)
+        if self.changed_on_disk(path):
+            raise ValueError(f"not saved: {os.path.basename(path)} was changed on disk since it was read "
+                             "(by another editor or tool). Reload it, then make the change again - nothing "
+                             "was overwritten")
         if backup and os.path.isfile(path) and not os.path.isfile(path + ".bak"):
             with open(path, "rb") as fh:
                 old = fh.read()
@@ -384,6 +416,7 @@ class GraphFile:
         self.raw = data
         self.source_form = "text"
         self.dirty = False
+        self._remember(path, data)
         return path
 
     # -- text ---------------------------------------------------------------------------------------
@@ -418,13 +451,46 @@ class GraphFile:
     def is_mesh(self, nid):
         return self.type(nid) in MESH_TYPES
 
+    def _mesh_index(self):
+        """The mesh nodes, in id order, by model and by (model, mesh name): built once per revision
+        of the graph (a node added or removed, or a field set), not walked again for every lookup."""
+        d = self.doc
+        try:
+            sig = (d.__dict__.get("_gen", 0), d.__dict__.get("_fgen", 0), len(d._nodes_list()))
+        except Exception:                      # noqa: BLE001 (a document without these: no index kept)
+            sig = None
+        c = self.__dict__.get("_mix")
+        if sig is not None and c is not None and c[0] is d and c[1] == sig:
+            return c[2]
+        meshes, by_model, by_name = [], {}, {}
+        for i in self.ids():
+            if not self.is_mesh(i):
+                continue
+            n = self.node(i)
+            st = model_stem(_sval(n.get("ModelFile")))
+            meshes.append(i)
+            by_model.setdefault(st, []).append(i)
+            by_name.setdefault((st, _sval(n.get("MeshName")) or ""), []).append(i)
+        ix = (meshes, by_model, by_name)
+        if sig is not None:
+            self._mix = (d, sig, ix)
+        return ix
+
     def mesh_nodes(self):
-        return [i for i in self.ids() if self.is_mesh(i)]
+        return list(self._mesh_index()[0])
 
     def nodes_for_model(self, stems):
         """Mesh nodes whose ModelFile is one of these models (stems as model_stem gives them)."""
         stems = {s.lower() for s in stems if s}
-        return [i for i in self.mesh_nodes() if model_stem(_sval(self.node(i).get("ModelFile"))) in stems]
+        by_model = self._mesh_index()[1]
+        hits = [i for s in stems for i in by_model.get(s, ())]
+        return sorted(set(hits)) if len(stems) > 1 else hits
+
+    def mesh_nodes_named(self, stems, mesh_name):
+        """Mesh nodes of these models drawing the mesh `mesh_name`, in id order."""
+        by_name = self._mesh_index()[2]
+        hits = [i for s in {s.lower() for s in stems if s} for i in by_name.get((s, mesh_name), ())]
+        return sorted(set(hits))
 
     def label(self, nid):
         """A short description of a node for the node list."""
@@ -812,7 +878,7 @@ def game_path(path, graph_path=None):
     """The path the game loads a file by ('blue/...'), from where it sits on disk: from its top
     folder (blue, snowdrop, dlc1-3, rogue) down. None when the file isn't under one (a path that
     doesn't start with one of those folders is nowhere the game looks)."""
-    parts = os.path.abspath(path).replace("\\", "/").split("/")
+    parts = os.path.abspath(real_of_bak(path)).replace("\\", "/").split("/")
     for i in range(len(parts) - 1, -1, -1):
         if parts[i].lower() in GAME_TOPS:
             return "/".join(parts[i:])
@@ -942,8 +1008,8 @@ def plan_textures(slots, files, roles=None, override_links=False):
     for f in sorted(files, key=first_pass):
         stem = _tstem(f)
         base, suf = _tsplit(f)
-        if suf not in SUFFIX_WORDS and roles.get(f):    # the role it plays in its Blender material
-            suf = roles[f]
+        if roles.get(f):                      # the role it plays in its Blender material decides; the
+            suf = roles[f]                    # file's ending only when it isn't plugged into anything known
         words = SUFFIX_WORDS.get(suf, ())
         if override_links and words:
             cand = [s for s in slots if s["pin"] not in taken and s["source"] != "none"
@@ -1073,19 +1139,24 @@ def set_textures(gf, nids, files, shaders=None, roles=None, override_links=False
     nowhere)."""
     log = []
     placed = set()
-    nodeset = set(nids)
     notes_all = []
-    for nid in nids:
+    plans = {}
+    for nid in nids:                           # (every pin's wish first, then the changes)
         slots = texture_slots(gf, nid, shaders)
         plan, _left, notes = plan_textures(slots, files, roles, override_links)
         notes_all += [n for n in notes if n not in notes_all]
+        plans[nid] = (slots, plan)
+    want = {(nid, pin): norm(f) for nid, (_sl, plan) in plans.items() for pin, f in plan.items()}
+    for nid in nids:
+        slots, plan = plans[nid]
         by_pin = {s["pin"]: s for s in slots}
         for pin, f in sorted(plan.items()):
             s = by_pin[pin]
             placed.add(f)
             if s["source"] == "constant" and s["path"] and norm(s["path"]) == norm(f):
                 continue
-            if s["source"] == "constant" and all(b in nodeset for _sp, b, _dp in gf.doc.outputs(s["cid"])):
+            # (in place only when every pin the constant feeds - on any node - asks for this same file)
+            if s["source"] == "constant" and all(want.get((b, dp)) == norm(f) for _sp, b, dp in gf.doc.outputs(s["cid"])):
                 gf.set_field(s["cid"], "value", f)
             else:
                 gf.wire_constant(nid, pin, "texture", f)
@@ -1162,6 +1233,16 @@ def _copy_nodes_from(gf, src_gf, nid):
             gf.doc.connect(na, sp, new, dp)
         elif a in have and gf.type(a) == src_gf.type(a):
             gf.doc.connect(a, sp, new, dp)
+    # ...and what it fed (a Cloth node, a pass...): each edge again, to the same node and pin, where
+    # that node is still there and the pin isn't fed by something else now (never a substitute)
+    skipped = []
+    for sp, b, dp in src_gf.doc.outputs(nid):
+        if b in have and gf.type(b) == src_gf.type(b):
+            if any(d == dp for _a, _s, d in gf.doc.inputs(b)):
+                skipped.append((b, dp))
+                continue
+            gf.doc.connect(new, sp, b, dp)
+    gf.last_skipped_outputs = skipped
     gf.dirty = True
     return new
 
@@ -1197,17 +1278,55 @@ def _nodes_from_original(gf, original, stems, model_file=None, mesh=None):
     return new
 
 
-def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=None, original_stems=()):
+def model_refs(gf, stems, old_model_rel=None, new_model_rel=None):
+    """Which model paths of the graph are this model's: with its game path known, only that path
+    (and the new one) - another folder's model of the same name is another model. Without it, the
+    paths with these stems; if they are in several folders, only the one most mesh nodes draw.
+    -> (set of normalised paths, note or None)."""
+    stems = {s.lower() for s in stems if s}
+    found = collections.Counter()
+    for nid in gf.ids():
+        for _f, v in gf.node(nid).items():
+            if v and v[0] == "str" and v[1].lower().endswith(".mmb") and model_stem(v[1]) in stems:
+                found[norm(v[1])] += 2 if gf.type(nid) in MESH_TYPES else 1
+    known = {norm(x) for x in (old_model_rel, new_model_rel) if x}
+    if old_model_rel and norm(old_model_rel) in found:  # (the graph names this very file: only it, then)
+        return {p for p in found if p in known} | known, None
+    if len({p.rsplit("/", 1)[0] for p in found}) <= 1:
+        return set(found) | known, None
+    main = found.most_common(1)[0][0]
+    others = sorted(p for p in found if p != main)
+    return {main} | known, ("NOTE - this graph also names a model of the same name elsewhere (%s): left as it is"
+                            % ", ".join(others[:3]))
+
+
+def _repoint(gf, nid, refs, path, log):
+    """Point a node's model fields that name one of `refs` at `path`."""
+    for field, v in list(gf.node(nid).items()):
+        if v and v[0] == "str" and v[1].lower().endswith(".mmb") and norm(v[1]) in refs and norm(v[1]) != norm(path):
+            # (the game's paths ignore letter case: the same file named in other case is left as it is)
+            gf.doc.set_field(nid, field, ("str", path, v[2]))
+            gf.dirty = True
+            log.append(f"node {nid}: {field} -> {path}")
+
+
+def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=None, original_stems=(),
+               old_model_rel=None):
     """Brings every node of graph `gf` that shows model `old_stem` (or already `new_stem`) in step
     with an export: see the module docstring. `changes`: [MeshChange]. `original`: the graph as it
     was before any session edits (a GraphFile), to put back the nodes of a reverted mesh; its nodes
     are the ones showing `original_stems` (the model's names back then) as well as these.
+    `old_model_rel`: the model's game path before the export - references are matched by it, so a
+    model of the same name in another folder is never taken for this one.
     -> [lines saying what changed] ([] when nothing did)."""
     if gf.readonly:
         return [f"{os.path.basename(gf.path)} not changed: {gf.readonly}"]
     log = []
     stems = {old_stem.lower(), new_stem.lower()}
-    nodes = gf.nodes_for_model(stems)
+    refs, note = model_refs(gf, stems | {x.lower() for x in original_stems if x}, old_model_rel, new_model_rel)
+    if note:
+        log.append(note)
+    nodes = [i for i in gf.nodes_for_model(stems) if norm(_sval(gf.node(i).get("ModelFile"))) in refs]
     by_name = {}
     for nid in nodes:
         by_name.setdefault(_sval(gf.node(nid).get("MeshName")) or "", []).append(nid)
@@ -1219,14 +1338,14 @@ def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=Non
             for field, v in list(gf.node(nid).items()):
                 if not (v and v[0] == "str" and v[1].lower().endswith(".mmb")):
                     continue
-                if model_stem(v[1]) not in stems:
+                if model_stem(v[1]) not in stems or norm(v[1]) not in refs:
                     continue
                 if new_model_rel and model_stem(new_model_rel) == new_stem.lower():
                     path = new_model_rel
                 else:
                     base = v[1].replace("\\", "/").rsplit("/", 1)
                     path = (base[0] + "/" if len(base) == 2 else "") + new_stem + ".mmb"
-                if path != v[1]:
+                if norm(path) != norm(v[1]):          # (letter case alone: the same file to the game)
                     gf.doc.set_field(nid, field, ("str", path, v[2]))
                     gf.dirty = True
                     log.append(f"node {nid}: {field} -> {path}")
@@ -1249,7 +1368,10 @@ def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=Non
     # new meshes first, removed ones last: a new mesh's node is copied from another mesh's, and
     # 'delete the game's meshes, add my own' would otherwise leave nothing to copy from
     for ch in sorted(changes, key=lambda c: bool(c.removed)):
-        mine = by_name.get(ch.was_name, []) + (by_name.get(ch.now_name, []) if ch.now_name != ch.was_name else [])
+        # (the nodes named as the mesh was - all names resolved before any rename, so swapping two
+        # meshes' names can't merge them; the new name's nodes only if none has the old one, for a
+        # node already renamed by an earlier export)
+        mine = list(by_name.get(ch.was_name, [])) or (list(by_name.get(ch.now_name, [])) if ch.now_name != ch.was_name else [])
         if ch.removed:
             for nid in mine:
                 gone = gf.remove(nid)
@@ -1297,6 +1419,11 @@ def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=Non
                 if new is not None:
                     mine.append(new)
                     log.append(f"mesh {ch.now_name}: node {new} put back (was node {oid})")
+                    if model_file:             # (the model's file as it is now, not the original's)
+                        _repoint(gf, new, refs | {norm(_sval(original.node(oid).get("ModelFile")))}, model_file, log)
+                    for b, dp in getattr(gf, "last_skipped_outputs", []):
+                        log.append(f"NOTE - node {new}: its link into node {b} ({dp}) wasn't put back - that input "
+                                   "is fed by another node now")
             if not back:
                 log.append(f"mesh {ch.now_name}: shown again in the model, but no node for it was found to "
                            "put back - add one with 'Add to graph'")
@@ -1393,8 +1520,12 @@ def sync_companions(gf, stems, new_stem, model_path, kinds=("cloth", "reflex"), 
         if kind not in kinds or not path:
             continue
         old = companion_of(path, kind, stems)
-        if old is None or old == new_stem.lower():
+        if old is None:
             continue
+        if old == new_stem.lower():            # (same name: only a model that moved folder takes it along)
+            cur_dir = path.replace("\\", "/").rsplit("/", 1)[0] if "/" in path.replace("\\", "/") else None
+            if not rel_dir or cur_dir is None or norm(cur_dir) == norm(rel_dir):
+                continue
         tail = _file_stem(path)[len(old):]                       # ("" or "_reflex")
         ext = os.path.splitext(path)[1]
         name = new_stem + tail + ext
@@ -1472,14 +1603,18 @@ def hand_on_outputs(gf, nid, heirs, handed=None):
     return log
 
 
-def drop_orphan_cloth(gf):
+def drop_orphan_cloth(gf, only=None):
     """A Cloth node none of whose meshes is left (they were removed with the model's old meshes)
     simulates nothing, and its cloth file is for meshes that are gone: it is removed. What took
     the cloth's skeleton from it is given the skeleton the cloth itself took (pin 9). A Cloth node
-    that kept some of its meshes is left alone, with a line saying which it lost. -> [lines]."""
+    that kept some of its meshes is left alone, with a line saying which it lost. `only`: the Cloth
+    nodes that lost a mesh in this operation (others - already there, maybe another model's - are
+    never touched). -> [lines]."""
     log = []
     for nid in list(gf.ids()):
         if _short(gf, nid) != "Cloth":
+            continue
+        if only is not None and nid not in only:
             continue
         ins = list(gf.doc.inputs(nid))
         meshes = [(a, dp) for a, _sp, dp in ins if dp in CLOTH_MESH_PINS]
@@ -1588,6 +1723,7 @@ def reconcile(gf, stems, meshes, add=(), remove_unknown=False, bones=None, origi
             log.append(f"mesh {name}: no node added ({e})")
     if remove_unknown:
         handed = {}
+        fed_cloth = set()                      # (Cloth nodes that lose a mesh here: the only ones looked at after)
         for name, nids in list(by_name.items()):
             if have.get(name) is not None:
                 continue
@@ -1595,12 +1731,13 @@ def reconcile(gf, stems, meshes, add=(), remove_unknown=False, bones=None, origi
                 log.append(f"mesh {name}: not in the model, but its node is the only one for the model: kept")
                 continue
             for nid in nids:
+                fed_cloth |= {b for _sp, b, _dp in gf.doc.outputs(nid) if _short(gf, b) == "Cloth"}
                 log += hand_on_outputs(gf, nid, [i for n, ids in by_name.items() if n != name and have.get(n) is not None
                                                  for i in ids], handed)
                 gf.remove(nid)
                 log.append(f"mesh {name}: not in the model{'' if name in have else ' any more'}, node {nid} removed")
             del by_name[name]
-        log += drop_orphan_cloth(gf)
+        log += drop_orphan_cloth(gf, only=fed_cloth)
     if bones is not None:
         low = {b.lower() for b in bones}
         for nid in gf.nodes_for_model(stems):

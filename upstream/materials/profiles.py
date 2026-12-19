@@ -30,6 +30,58 @@ from .nodes import (
 from .registry import RUSTY_METAL_VC_DEFAULT_TEXTURES, profile_traits
 from .textures import _load_image
 
+# A shader that only alpha-tests its colour alpha (it discards a pixel below Gfx_AlphaRef and otherwise
+# writes a solid surface) has that alpha drawn as the test does: on or off, never part see-through. What
+# the alpha holds tells the two uses apart. An alpha made for cutting out is all or nothing: its
+# see-through texels outnumber its in-between ones (eyelashes, decals, the banshee's feathers). An alpha
+# that holds shading (the Na'vi skin keeps its ambient occlusion there) is mostly in between and next to
+# never see-through, and the game draws that surface solid.
+ALPHA_TEST_REF = 0.5             # (the usual alpha-test reference)
+SEE_THROUGH_BELOW = 0.1          # (a texel this transparent is see-through)
+SOLID_FROM = 0.9                 # (and one this opaque is solid; between the two: in between)
+MIN_SEE_THROUGH = 0.002          # (a cut-out has at least this share of see-through texels)
+_ALPHA_SHAPE = {}
+
+
+def _alpha_shape(image):
+    """(share of see-through texels, share of in-between ones) of an image's alpha, or None when its
+    pixels can't be read. Worked out once per image file."""
+    if image is None:
+        return None
+    try:
+        path = bpy.path.abspath(image.filepath)
+        key = (path, os.path.getmtime(path), os.path.getsize(path)) if path and os.path.isfile(path) else None
+    except (OSError, ValueError):
+        key = None
+    if key is not None and key in _ALPHA_SHAPE:
+        return _ALPHA_SHAPE[key]
+    try:
+        import numpy as np
+        w, h = image.size
+        if not w or not h:
+            return None
+        px = np.empty(w * h * 4, np.float32)
+        image.pixels.foreach_get(px)
+        a = px[3::4]
+        shape = (float((a < SEE_THROUGH_BELOW).mean()), float(((a >= SEE_THROUGH_BELOW) & (a < SOLID_FROM)).mean()))
+    except Exception:  # noqa: BLE001
+        return None
+    if key is not None:
+        if len(_ALPHA_SHAPE) > 256:
+            _ALPHA_SHAPE.clear()
+        _ALPHA_SHAPE[key] = shape
+    return shape
+
+
+def alpha_is_cutout(image):
+    """Whether an alpha-tested colour texture's alpha is a cut-out (else it holds shading: drawn solid).
+    When its pixels can't be read it is taken for a cut-out, drawn on or off."""
+    shape = _alpha_shape(image)
+    if shape is None:
+        return True
+    see, mid = shape
+    return see >= MIN_SEE_THROUGH and see >= mid
+
 
 def _set_pattern_ramp(node, colors):
     elements = sorted(node.color_ramp.elements, key=lambda element: element.position)
@@ -57,7 +109,7 @@ def _set_pattern_control(nodes, index, level, invert):
 
 def apply_banshee_pattern(material, image, colors, control, logical_path):
     """Apply one body/head vanity pattern to an imported wildlife material."""
-    if material is None or not material.use_nodes or len(colors) != 10:
+    if material is None or material.node_tree is None or len(colors) != 10:
         return False
     nodes = material.node_tree.nodes
     links = material.node_tree.links
@@ -119,14 +171,15 @@ def apply_banshee_pattern(material, image, colors, control, logical_path):
         links.new(pattern2, pattern_add.inputs[1])
         pattern_clamp = _clamp_node(nodes, "Clamp wildlife pattern", 930, 520)
         links.new(pattern_add.outputs[0], pattern_clamp.inputs["Value"])
-        coat_mix = nodes.new("ShaderNodeMixRGB")
+        coat_mix = nodes.new("ShaderNodeMix")
+        coat_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
         coat_mix.blend_type = "MIX"
         coat_mix.label = "Select wildlife coat"
         coat_mix.name = coat_mix.label
         coat_mix.location = (1100, 520)
         links.new(pattern_clamp.outputs[0], coat_mix.inputs[0])
-        links.new(coat1_output, coat_mix.inputs[1])
-        links.new(coat2_output, coat_mix.inputs[2])
+        links.new(coat1_output, coat_mix.inputs[6])
+        links.new(coat2_output, coat_mix.inputs[7])
         coat_sqrt = nodes.new("ShaderNodeGamma")
         coat_sqrt.label = "Snowdrop coat sqrt"
         coat_sqrt.name = coat_sqrt.label
@@ -137,22 +190,23 @@ def apply_banshee_pattern(material, image, colors, control, logical_path):
         diffuse_sqrt.name = diffuse_sqrt.label
         diffuse_sqrt.inputs["Gamma"].default_value = 0.5
         diffuse_sqrt.location = (1280, 700)
-        links.new(coat_mix.outputs["Color"], coat_sqrt.inputs["Color"])
+        links.new(coat_mix.outputs[2], coat_sqrt.inputs["Color"])
         links.new(diffuse.outputs["Color"], diffuse_sqrt.inputs["Color"])
-        overlay = nodes.new("ShaderNodeMixRGB")
+        overlay = nodes.new("ShaderNodeMix")
+        overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
         overlay.blend_type = "OVERLAY"
         overlay.label = "Wildlife coat overlay"
         overlay.name = overlay.label
         overlay.location = (1470, 600)
         links.new(mask_channels.outputs["Blue"], overlay.inputs[0])
-        links.new(diffuse_sqrt.outputs["Color"], overlay.inputs[1])
-        links.new(coat_sqrt.outputs["Color"], overlay.inputs[2])
+        links.new(diffuse_sqrt.outputs["Color"], overlay.inputs[6])
+        links.new(coat_sqrt.outputs["Color"], overlay.inputs[7])
         square = nodes.new("ShaderNodeGamma")
         square.label = "Snowdrop coat square"
         square.name = square.label
         square.inputs["Gamma"].default_value = 2.0
         square.location = (1650, 600)
-        links.new(overlay.outputs["Color"], square.inputs["Color"])
+        links.new(overlay.outputs[2], square.inputs["Color"])
         for link in list(shader.inputs["Base Color"].links):
             links.remove(link)
         links.new(square.outputs["Color"], shader.inputs["Base Color"])
@@ -220,7 +274,7 @@ def apply_banshee_pattern(material, image, colors, control, logical_path):
 
 def restore_banshee_pattern(material):
     """Restore the wildlife pattern values saved before the first selection."""
-    if material is None or not material.use_nodes:
+    if material is None or material.node_tree is None:
         return False
     nodes = material.node_tree.nodes
     links = material.node_tree.links
@@ -380,7 +434,10 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             continue
         shader_name = os.path.basename(binding.get("shader", "")).casefold()
         traits = profile_traits(shader_name)
-        is_navi_skin = "navi_skin" in traits
+        # (a skin shader its own source shows to be one - the player's body and arms, among others:
+        # roughness from the normal texture's blue, occlusion from the colour's alpha; see
+        # extras_ui._skin_from_source. Shaders with a profile of their own keep it.)
+        is_navi_skin = "navi_skin" in traits or (not traits and bool(binding.get("skin_source")))
         is_navi_detail = "navi_detail" in traits
         is_wildlife_skin = "wildlife_skin" in traits
         is_wildlife_fur = "wildlife_fur" in traits
@@ -413,15 +470,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             bpy.data.materials.get(material_name)
             or bpy.data.materials.new(material_name)
         )
-        material.use_nodes = True
         material["afop_material_source"] = source_path
+        material["afop_built_for"] = mesh.name      # (the mesh it shows: on another mesh, its textures are a choice)
         if binding.get("shader"):
             material["afop_shader"] = binding["shader"]
         # (the colour texture the source binds, whether or not its file is on disk)
         material["afop_diffuse_named"] = str(binding.get("d") or "")
-        if source_path.casefold().endswith(".mgraphobject"):
+        _kind = source_path.casefold()[:-4] if source_path.casefold().endswith(".bak") else source_path.casefold()
+        if _kind.endswith(".mgraphobject"):
             material["afop_mgraphobject"] = source_path
-        elif source_path.casefold().endswith(".mcompoundnode"):
+        elif _kind.endswith(".mcompoundnode"):
             material["afop_mcompoundnode"] = source_path
         nodes = material.node_tree.nodes
         links = material.node_tree.links
@@ -785,14 +843,38 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 # surface values below instead of connecting R/G directly.
                 mask_separate.label = "R/G/B/A: rusty-metal procedural controls"
             else:
-                metallic_output = mask_separate.outputs["Red"]
-                if shader_name == "px_character_gear_simple.mshader":
+                # where the shader's metal comes from, as its source reads: a fixed value (the
+                # skin shaders write 0 and use R for something else), one of the mask's channels,
+                # or worked out (R, as Snowdrop's packed mask has it)
+                metal_source = binding.get("metal_source") or ()
+                if metal_source and metal_source[0] == "constant":
+                    metallic_output = None
+                    shader.inputs["Metallic"].default_value = float(metal_source[1])
+                    mask_separate.label = "G: Roughness  (metal %g, fixed by the shader)" % float(metal_source[1])
+                elif metal_source and metal_source[0] == "parameter":
+                    metallic_output = None     # (a material parameter: the graph object's value, else the shader's)
+                    value = _float_parameter(parameters.get(metal_source[1]),
+                                             metal_source[2] if metal_source[2] is not None else 0.0)
+                    shader.inputs["Metallic"].default_value = max(0.0, min(1.0, value))
+                    mask_separate.label = "G: Roughness  (metal from %s: %g)" % (metal_source[1], value)
+                elif metal_source and metal_source[0] == "channel" and metal_source[1] != "R":
+                    metallic_output = (mask.outputs["Alpha"] if metal_source[1] == "A" else
+                                       mask_separate.outputs[{"G": "Green", "B": "Blue"}[metal_source[1]]])
+                elif metal_source and metal_source[0] == "computed" and "R" not in metal_source[1]:
+                    metallic_output = None     # (worked out from something other than the mask's R: not made up)
+                    mask_separate.label = "G: Roughness  (the shader's metal isn't read from this texture)"
+                else:
+                    metallic_output = mask_separate.outputs["Red"]
+                if metallic_output is None:
+                    pass
+                elif shader_name == "px_character_gear_simple.mshader":
                     metal_threshold = _math_node(
                         nodes, "GREATER_THAN", "Gear metallic threshold", 55, -340, 0.6
                     )
                     links.new(metallic_output, metal_threshold.inputs[0])
                     metallic_output = metal_threshold.outputs[0]
-                links.new(metallic_output, shader.inputs["Metallic"])
+                if metallic_output is not None:
+                    links.new(metallic_output, shader.inputs["Metallic"])
                 links.new(mask_separate.outputs["Green"], shader.inputs["Roughness"])
             material["afop_mask"] = mask_path
 
@@ -929,15 +1011,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     *_color_parameter(parameters.get("myColorOverlay"), (0.5,) * 3),
                     1.0,
                 )
-                overlay = nodes.new("ShaderNodeMixRGB")
+                overlay = nodes.new("ShaderNodeMix")
+                overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 overlay.blend_type = "OVERLAY"
                 overlay.inputs[0].default_value = 1.0
                 overlay.label = "Snowdrop OverlayNoMask"
                 overlay.name = overlay.label
                 overlay.location = (55, 300)
-                links.new(diffuse_node.outputs["Color"], overlay.inputs[1])
-                links.new(overlay_color.outputs[0], overlay.inputs[2])
-                base_color_override = overlay.outputs["Color"]
+                links.new(diffuse_node.outputs["Color"], overlay.inputs[6])
+                links.new(overlay_color.outputs[0], overlay.inputs[7])
+                base_color_override = overlay.outputs[2]
             material["afop_shader_profile"] = "rusty_metal_static"
             material["afop_profile_limit"] = (
                 "Rust/scratch/dirt weather functions require engine scan masks"
@@ -952,14 +1035,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 *_color_parameter(parameters.get("myColorAdd"), (0.0,) * 3),
                 1.0,
             )
-            add_color = nodes.new("ShaderNodeMixRGB")
+            add_color = nodes.new("ShaderNodeMix")
+            add_color.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
             add_color.blend_type = "ADD"
             add_color.inputs[0].default_value = 1.0
             add_color.label = "Simple Glass color add"
             add_color.name = add_color.label
             add_color.location = (55, 340)
-            links.new(diffuse_node.outputs["Color"], add_color.inputs[1])
-            links.new(color_add.outputs[0], add_color.inputs[2])
+            links.new(diffuse_node.outputs["Color"], add_color.inputs[6])
+            links.new(color_add.outputs[0], add_color.inputs[7])
 
             color_overlay = nodes.new("ShaderNodeRGB")
             color_overlay.label = "Simple Glass authored color overlay"
@@ -969,15 +1053,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 *_color_parameter(parameters.get("myColorOverlay"), (0.5,) * 3),
                 1.0,
             )
-            overlay = nodes.new("ShaderNodeMixRGB")
+            overlay = nodes.new("ShaderNodeMix")
+            overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
             overlay.blend_type = "OVERLAY"
             overlay.inputs[0].default_value = 1.0
             overlay.label = "Simple Glass Snowdrop overlay"
             overlay.name = overlay.label
             overlay.location = (475, 340)
-            links.new(add_color.outputs["Color"], overlay.inputs[1])
-            links.new(color_overlay.outputs[0], overlay.inputs[2])
-            base_color_override = overlay.outputs["Color"]
+            links.new(add_color.outputs[2], overlay.inputs[6])
+            links.new(color_overlay.outputs[0], overlay.inputs[7])
+            base_color_override = overlay.outputs[2]
 
             alpha_add = _math_node(
                 nodes,
@@ -1020,15 +1105,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 _float_parameter(parameters.get("myUseAlbedo"), 0.0) > 0.5
                 and diffuse_node is not None
             ):
-                albedo_multiply = nodes.new("ShaderNodeMixRGB")
+                albedo_multiply = nodes.new("ShaderNodeMix")
+                albedo_multiply.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 albedo_multiply.blend_type = "MULTIPLY"
                 albedo_multiply.inputs[0].default_value = 1.0
                 albedo_multiply.label = "Rusty metal authored albedo"
                 albedo_multiply.name = albedo_multiply.label
                 albedo_multiply.location = (650, 520)
-                links.new(diffuse_node.outputs["Color"], albedo_multiply.inputs[1])
-                links.new(base_color, albedo_multiply.inputs[2])
-                base_color = albedo_multiply.outputs["Color"]
+                links.new(diffuse_node.outputs["Color"], albedo_multiply.inputs[6])
+                links.new(base_color, albedo_multiply.inputs[7])
+                base_color = albedo_multiply.outputs[2]
 
             base_metal = max(
                 0.0, min(1.0, _float_parameter(parameters.get("myBaseisMetal"), 0.0))
@@ -1061,14 +1147,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                         f"my{prefix}Color", f"Vertex {prefix} surface color",
                         880, y + 80, (1.0, 1.0, 1.0),
                     )
-                    color_mix = nodes.new("ShaderNodeMixRGB")
+                    color_mix = nodes.new("ShaderNodeMix")
+                    color_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                     color_mix.label = f"Vertex {prefix} surface blend"
                     color_mix.name = color_mix.label
                     color_mix.location = (1120 + index * 190, y + 80)
                     links.new(vertex_channels.outputs[channel], color_mix.inputs[0])
-                    links.new(color_result, color_mix.inputs[1])
-                    links.new(region_color, color_mix.inputs[2])
-                    color_result = color_mix.outputs["Color"]
+                    links.new(color_result, color_mix.inputs[6])
+                    links.new(region_color, color_mix.inputs[7])
+                    color_result = color_mix.outputs[2]
 
                     metal_mix = nodes.new("ShaderNodeMix")
                     metal_mix.data_type = "FLOAT"
@@ -1164,15 +1251,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 return mix.outputs["Result"]
 
             def mix_color(factor, first, second, label, x, y, blend_type="MIX"):
-                mix = nodes.new("ShaderNodeMixRGB")
+                mix = nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 mix.blend_type = blend_type
                 mix.label = label
                 mix.name = label
                 mix.location = (x, y)
                 socket_input(mix.inputs[0], factor)
-                socket_input(mix.inputs[1], first)
-                socket_input(mix.inputs[2], second)
-                return mix.outputs["Color"]
+                socket_input(mix.inputs[6], first)
+                socket_input(mix.inputs[7], second)
+                return mix.outputs[2]
 
             def binary_math(operation, first, second, label, x, y):
                 math = _math_node(nodes, operation, label, x, y)
@@ -1785,13 +1873,14 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     scar_color.outputs[0].default_value = (
                         *_color_parameter(parameters.get("myScarColor")), 1.0
                     )
-                    scar_mix = nodes.new("ShaderNodeMixRGB")
+                    scar_mix = nodes.new("ShaderNodeMix")
+                    scar_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                     scar_mix.label = "Navi scar color mask"
                     scar_mix.name = scar_mix.label
                     links.new(scar_channels.outputs["Blue"], scar_mix.inputs[0])
-                    links.new(diffuse_node.outputs["Color"], scar_mix.inputs[1])
-                    links.new(scar_color.outputs[0], scar_mix.inputs[2])
-                    base_color_override = scar_mix.outputs["Color"]
+                    links.new(diffuse_node.outputs["Color"], scar_mix.inputs[6])
+                    links.new(scar_color.outputs[0], scar_mix.inputs[7])
+                    base_color_override = scar_mix.outputs[2]
             for link in list(normal.inputs["Color"].links):
                 links.remove(link)
             links.new(current_color, normal.inputs["Color"])
@@ -1976,13 +2065,14 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     nodes, "Clamp wildlife pattern", 930, 520
                 )
                 links.new(pattern_add.outputs[0], pattern_clamp.inputs["Value"])
-                coat_mix = nodes.new("ShaderNodeMixRGB")
+                coat_mix = nodes.new("ShaderNodeMix")
+                coat_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 coat_mix.label = "Select wildlife coat"
                 coat_mix.name = coat_mix.label
                 coat_mix.location = (1100, 520)
                 links.new(pattern_clamp.outputs[0], coat_mix.inputs[0])
-                links.new(coat1, coat_mix.inputs[1])
-                links.new(coat2, coat_mix.inputs[2])
+                links.new(coat1, coat_mix.inputs[6])
+                links.new(coat2, coat_mix.inputs[7])
                 coat_sqrt = nodes.new("ShaderNodeGamma")
                 coat_sqrt.label = "Snowdrop coat sqrt"
                 coat_sqrt.inputs["Gamma"].default_value = 0.5
@@ -1991,21 +2081,22 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 diffuse_sqrt.label = "Snowdrop diffuse sqrt"
                 diffuse_sqrt.inputs["Gamma"].default_value = 0.5
                 diffuse_sqrt.location = (1280, 700)
-                links.new(coat_mix.outputs["Color"], coat_sqrt.inputs["Color"])
+                links.new(coat_mix.outputs[2], coat_sqrt.inputs["Color"])
                 links.new(diffuse_node.outputs["Color"], diffuse_sqrt.inputs["Color"])
-                coat_overlay = nodes.new("ShaderNodeMixRGB")
+                coat_overlay = nodes.new("ShaderNodeMix")
+                coat_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 coat_overlay.blend_type = "OVERLAY"
                 coat_overlay.label = "Wildlife coat overlay"
                 coat_overlay.name = coat_overlay.label
                 coat_overlay.location = (1470, 600)
                 links.new(mask_separate.outputs["Blue"], coat_overlay.inputs[0])
-                links.new(diffuse_sqrt.outputs["Color"], coat_overlay.inputs[1])
-                links.new(coat_sqrt.outputs["Color"], coat_overlay.inputs[2])
+                links.new(diffuse_sqrt.outputs["Color"], coat_overlay.inputs[6])
+                links.new(coat_sqrt.outputs["Color"], coat_overlay.inputs[7])
                 coat_square = nodes.new("ShaderNodeGamma")
                 coat_square.label = "Snowdrop coat square"
                 coat_square.inputs["Gamma"].default_value = 2.0
                 coat_square.location = (1650, 600)
-                links.new(coat_overlay.outputs["Color"], coat_square.inputs["Color"])
+                links.new(coat_overlay.outputs[2], coat_square.inputs["Color"])
                 base_color_override = coat_square.outputs["Color"]
                 material["afop_pattern_coat"] = pattern_path
             elif pattern is not None:
@@ -2296,13 +2387,14 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     nodes, "Clamp wildlife pattern", 930, 520
                 )
                 links.new(pattern_add.outputs[0], pattern_clamp.inputs["Value"])
-                coat_mix = nodes.new("ShaderNodeMixRGB")
+                coat_mix = nodes.new("ShaderNodeMix")
+                coat_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 coat_mix.label = "Select wildlife coat"
                 coat_mix.name = coat_mix.label
                 coat_mix.location = (1100, 520)
                 links.new(pattern_clamp.outputs[0], coat_mix.inputs[0])
-                links.new(coat1, coat_mix.inputs[1])
-                links.new(coat2, coat_mix.inputs[2])
+                links.new(coat1, coat_mix.inputs[6])
+                links.new(coat2, coat_mix.inputs[7])
                 coat_sqrt = nodes.new("ShaderNodeGamma")
                 coat_sqrt.label = "Snowdrop coat sqrt"
                 coat_sqrt.inputs["Gamma"].default_value = 0.5
@@ -2311,26 +2403,27 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 diffuse_sqrt.label = "Snowdrop diffuse sqrt"
                 diffuse_sqrt.inputs["Gamma"].default_value = 0.5
                 diffuse_sqrt.location = (1280, 700)
-                links.new(coat_mix.outputs["Color"], coat_sqrt.inputs["Color"])
+                links.new(coat_mix.outputs[2], coat_sqrt.inputs["Color"])
                 links.new(
                     diffuse_node.outputs["Color"], diffuse_sqrt.inputs["Color"]
                 )
-                coat_overlay = nodes.new("ShaderNodeMixRGB")
+                coat_overlay = nodes.new("ShaderNodeMix")
+                coat_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 coat_overlay.blend_type = "OVERLAY"
                 coat_overlay.label = "Wildlife coat overlay"
                 coat_overlay.name = coat_overlay.label
                 coat_overlay.location = (1470, 600)
                 links.new(mask_separate.outputs["Blue"], coat_overlay.inputs[0])
                 links.new(
-                    diffuse_sqrt.outputs["Color"], coat_overlay.inputs[1]
+                    diffuse_sqrt.outputs["Color"], coat_overlay.inputs[6]
                 )
-                links.new(coat_sqrt.outputs["Color"], coat_overlay.inputs[2])
+                links.new(coat_sqrt.outputs["Color"], coat_overlay.inputs[7])
                 coat_square = nodes.new("ShaderNodeGamma")
                 coat_square.label = "Snowdrop coat square"
                 coat_square.inputs["Gamma"].default_value = 2.0
                 coat_square.location = (1650, 600)
                 links.new(
-                    coat_overlay.outputs["Color"], coat_square.inputs["Color"]
+                    coat_overlay.outputs[2], coat_square.inputs["Color"]
                 )
                 base_color_override = coat_square.outputs["Color"]
                 material["afop_pattern_coat"] = pattern_path
@@ -2358,7 +2451,6 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 )
                 emission_input = (
                     shader.inputs.get("Emission Color")
-                    or shader.inputs.get("Emission")
                 )
                 if emission_input is not None:
                     links.new(bio_ramp, emission_input)
@@ -2463,14 +2555,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     "Medusa bloodvein normal (RNM)", 1660, -300,
                 )
                 current_color = blood_layer.outputs["Normal Color"]
-                blood_mix = nodes.new("ShaderNodeMixRGB")
+                blood_mix = nodes.new("ShaderNodeMix")
+                blood_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 blood_mix.label = "Medusa bloodvein color"
                 blood_mix.name = blood_mix.label
                 blood_mix.location = (300, 350)
                 links.new(blood_color.outputs["Alpha"], blood_mix.inputs[0])
-                links.new(diffuse_node.outputs["Color"], blood_mix.inputs[1])
-                links.new(blood_color.outputs["Color"], blood_mix.inputs[2])
-                base_color_override = blood_mix.outputs["Color"]
+                links.new(diffuse_node.outputs["Color"], blood_mix.inputs[6])
+                links.new(blood_color.outputs["Color"], blood_mix.inputs[7])
+                base_color_override = blood_mix.outputs[2]
                 material["afop_bloodvein_color"] = blood_color_path
                 material["afop_bloodvein_normal"] = blood_normal_path
             for link in list(normal.inputs["Color"].links):
@@ -2633,14 +2726,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 shadow_color.outputs[0].default_value = (
                     *_color_parameter(parameters.get("myShadowColor")), 1.0
                 )
-                shell_shadow = nodes.new("ShaderNodeMixRGB")
+                shell_shadow = nodes.new("ShaderNodeMix")
+                shell_shadow.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 shell_shadow.label = "Eye-shell vertex shadow"
                 shell_shadow.name = shell_shadow.label
                 shell_shadow.location = (1420, 300)
                 links.new(vertex_channels.outputs["Green"], shell_shadow.inputs[0])
-                links.new(shell_color.outputs[0], shell_shadow.inputs[1])
-                links.new(shadow_color.outputs[0], shell_shadow.inputs[2])
-                base_color_override = shell_shadow.outputs["Color"]
+                links.new(shell_color.outputs[0], shell_shadow.inputs[6])
+                links.new(shadow_color.outputs[0], shell_shadow.inputs[7])
+                base_color_override = shell_shadow.outputs[2]
 
                 shell_roughness = nodes.new("ShaderNodeMix")
                 shell_roughness.data_type = "FLOAT"
@@ -2727,15 +2821,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 *_color_parameter(parameters.get("myColorMultiply"), (0.5,) * 3),
                 1.0,
             )
-            constant_color = nodes.new("ShaderNodeMixRGB")
+            constant_color = nodes.new("ShaderNodeMix")
+            constant_color.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
             constant_color.blend_type = "MULTIPLY"
             constant_color.inputs[0].default_value = 1.0
             constant_color.label = "Constants shader color"
             constant_color.name = constant_color.label
             constant_color.location = (1080, 300)
-            links.new(diffuse_node.outputs["Color"], constant_color.inputs[1])
-            links.new(constant_tint.outputs[0], constant_color.inputs[2])
-            base_color_override = constant_color.outputs["Color"]
+            links.new(diffuse_node.outputs["Color"], constant_color.inputs[6])
+            links.new(constant_tint.outputs[0], constant_color.inputs[7])
+            base_color_override = constant_color.outputs[2]
             shader.inputs["Metallic"].default_value = max(
                 0.0,
                 min(1.0, _float_parameter(parameters.get("myMetalness"), 0.0)),
@@ -2749,7 +2844,7 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             )
             if any(component > 0.0 for component in emission_color):
                 emission_input = (
-                    shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+                    shader.inputs.get("Emission Color")
                 )
                 if emission_input is not None:
                     emission_input.default_value = (*emission_color, 1.0)
@@ -2770,15 +2865,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     ),
                     1.0,
                 )
-                skin_overlay = nodes.new("ShaderNodeMixRGB")
+                skin_overlay = nodes.new("ShaderNodeMix")
+                skin_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 skin_overlay.blend_type = "OVERLAY"
                 skin_overlay.label = "VHQ skin material-B overlay"
                 skin_overlay.name = skin_overlay.label
                 skin_overlay.location = (1080, 360)
                 links.new(mask_separate.outputs["Blue"], skin_overlay.inputs[0])
-                links.new(diffuse_node.outputs["Color"], skin_overlay.inputs[1])
-                links.new(skin_tint.outputs[0], skin_overlay.inputs[2])
-                base_color_override = skin_overlay.outputs["Color"]
+                links.new(diffuse_node.outputs["Color"], skin_overlay.inputs[6])
+                links.new(skin_tint.outputs[0], skin_overlay.inputs[7])
+                base_color_override = skin_overlay.outputs[2]
 
                 inverse_sss = _math_node(
                     nodes, "SUBTRACT", "VHQ skin 1 - material R", 1080, -520
@@ -2847,7 +2943,7 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             )
             if bio is not None:
                 emission_input = (
-                    shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+                    shader.inputs.get("Emission Color")
                 )
                 if emission_input is not None:
                     links.new(bio.outputs["Color"], emission_input)
@@ -2960,14 +3056,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 depth_map.inputs["To Min"].default_value = float(depth[2])
                 depth_map.inputs["To Max"].default_value = float(depth[3])
                 links.new(hair_channels.outputs["Blue"], depth_map.inputs["Value"])
-                depth_overlay = nodes.new("ShaderNodeMixRGB")
+                depth_overlay = nodes.new("ShaderNodeMix")
+                depth_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 depth_overlay.blend_type = "OVERLAY"
                 depth_overlay.inputs[0].default_value = 1.0
                 depth_overlay.label = "Hair depth color overlay"
                 depth_overlay.name = depth_overlay.label
                 depth_overlay.location = (300, 500)
-                links.new(hair_ramp.outputs["Color"], depth_overlay.inputs[1])
-                links.new(depth_map.outputs["Result"], depth_overlay.inputs[2])
+                links.new(hair_ramp.outputs["Color"], depth_overlay.inputs[6])
+                links.new(depth_map.outputs["Result"], depth_overlay.inputs[7])
 
                 root_strength = max(
                     0.0,
@@ -2986,29 +3083,31 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 )
                 links.new(hair_channels.outputs["Red"], root_scale.inputs[0])
                 links.new(root_scale.outputs[0], root_bias.inputs[0])
-                root_multiply = nodes.new("ShaderNodeMixRGB")
+                root_multiply = nodes.new("ShaderNodeMix")
+                root_multiply.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 root_multiply.blend_type = "MULTIPLY"
                 root_multiply.inputs[0].default_value = 1.0
                 root_multiply.label = "Apply hair root darkening"
                 root_multiply.name = root_multiply.label
                 root_multiply.location = (880, 500)
-                links.new(depth_overlay.outputs["Color"], root_multiply.inputs[1])
-                links.new(root_bias.outputs[0], root_multiply.inputs[2])
-                hair_color_output = root_multiply.outputs["Color"]
+                links.new(depth_overlay.outputs[2], root_multiply.inputs[6])
+                links.new(root_bias.outputs[0], root_multiply.inputs[7])
+                hair_color_output = root_multiply.outputs[2]
                 if hair_ao is not None:
                     hair_ao_channels = _separate_node(
                         nodes, links, hair_ao.outputs["Color"],
                         "Hair AO channels", -360, -920,
                     )
-                    ao_multiply = nodes.new("ShaderNodeMixRGB")
+                    ao_multiply = nodes.new("ShaderNodeMix")
+                    ao_multiply.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                     ao_multiply.blend_type = "MULTIPLY"
                     ao_multiply.inputs[0].default_value = 1.0
                     ao_multiply.label = "Apply hair AO"
                     ao_multiply.name = ao_multiply.label
                     ao_multiply.location = (1080, 500)
-                    links.new(hair_color_output, ao_multiply.inputs[1])
-                    links.new(hair_ao_channels.outputs["Red"], ao_multiply.inputs[2])
-                    hair_color_output = ao_multiply.outputs["Color"]
+                    links.new(hair_color_output, ao_multiply.inputs[6])
+                    links.new(hair_ao_channels.outputs["Red"], ao_multiply.inputs[7])
+                    hair_color_output = ao_multiply.outputs[2]
                 base_color_override = hair_color_output
                 if diffuse_node is None:
                     links.new(base_color_override, shader.inputs["Base Color"])
@@ -3167,14 +3266,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                         links.new(vertex_source, vertex_weight.inputs[0])
                         links.new(strength.outputs[0], vertex_weight.inputs[1])
                         factor = vertex_weight.outputs[0]
-                    weighted = nodes.new("ShaderNodeMixRGB")
+                    weighted = nodes.new("ShaderNodeMix")
+                    weighted.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                     weighted.label = label
                     weighted.name = label
                     weighted.location = (x, y)
-                    weighted.inputs[1].default_value = (0.5, 0.5, 0.5, 1.0)
+                    weighted.inputs[6].default_value = (0.5, 0.5, 0.5, 1.0)
                     links.new(factor, weighted.inputs[0])
-                    links.new(source, weighted.inputs[2])
-                    return weighted.outputs["Color"]
+                    links.new(source, weighted.inputs[7])
+                    return weighted.outputs[2]
 
                 set_a = weighted_set_channel(
                     channels_a.outputs["Red"],
@@ -3188,42 +3288,45 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                     _float_parameter(parameters.get("myNormalBOverlay"), 0.5),
                     "Weighted SetRock B lookup channel", -80, 80,
                 )
-                set_overlay = nodes.new("ShaderNodeMixRGB")
+                set_overlay = nodes.new("ShaderNodeMix")
+                set_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 set_overlay.blend_type = "OVERLAY"
                 set_overlay.inputs[0].default_value = 1.0
                 set_overlay.label = "Approximate SetRock normal overlay"
                 set_overlay.name = set_overlay.label
                 set_overlay.location = (180, 220)
-                links.new(set_b, set_overlay.inputs[1])
-                links.new(set_a, set_overlay.inputs[2])
-                mask_overlay = nodes.new("ShaderNodeMixRGB")
+                links.new(set_b, set_overlay.inputs[6])
+                links.new(set_a, set_overlay.inputs[7])
+                mask_overlay = nodes.new("ShaderNodeMix")
+                mask_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 mask_overlay.blend_type = "OVERLAY"
                 mask_overlay.inputs[0].default_value = 1.0
                 mask_overlay.label = "Natural rock unique-mask overlay"
                 mask_overlay.name = mask_overlay.label
                 mask_overlay.location = (400, 220)
-                links.new(set_overlay.outputs["Color"], mask_overlay.inputs[1])
-                links.new(mask_channels.outputs["Red"], mask_overlay.inputs[2])
+                links.new(set_overlay.outputs[2], mask_overlay.inputs[6])
+                links.new(mask_channels.outputs["Red"], mask_overlay.inputs[7])
                 lookup_uv = nodes.new("ShaderNodeCombineXYZ")
                 lookup_uv.label = "Natural rock gradient lookup UV"
                 lookup_uv.name = lookup_uv.label
                 lookup_uv.location = (620, 220)
-                links.new(mask_overlay.outputs["Color"], lookup_uv.inputs["X"])
+                links.new(mask_overlay.outputs[2], lookup_uv.inputs["X"])
                 links.new(channels_b.outputs["Red"], lookup_uv.inputs["Y"])
                 for link in list(rock_gradient.inputs["Vector"].links):
                     links.remove(link)
                 links.new(lookup_uv.outputs["Vector"], rock_gradient.inputs["Vector"])
                 base_color_override = rock_gradient.outputs["Color"]
                 if ao_output is not None:
-                    rock_ao = nodes.new("ShaderNodeMixRGB")
+                    rock_ao = nodes.new("ShaderNodeMix")
+                    rock_ao.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                     rock_ao.blend_type = "MULTIPLY"
                     rock_ao.inputs[0].default_value = 1.0
                     rock_ao.label = "Natural rock gradient x unique AO"
                     rock_ao.name = rock_ao.label
                     rock_ao.location = (1080, 360)
-                    links.new(base_color_override, rock_ao.inputs[1])
-                    links.new(ao_output, rock_ao.inputs[2])
-                    base_color_override = rock_ao.outputs["Color"]
+                    links.new(base_color_override, rock_ao.inputs[6])
+                    links.new(ao_output, rock_ao.inputs[7])
+                    base_color_override = rock_ao.outputs[2]
                 if diffuse_node is None:
                     links.new(base_color_override, shader.inputs["Base Color"])
                 for link in list(shader.inputs["Roughness"].links):
@@ -3286,7 +3389,8 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 for link in list(patch_overlay.inputs["Vector"].links):
                     links.remove(link)
                 links.new(projected_scale.outputs["Vector"], patch_overlay.inputs["Vector"])
-                patch_color = nodes.new("ShaderNodeMixRGB")
+                patch_color = nodes.new("ShaderNodeMix")
+                patch_color.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 patch_color.blend_type = "OVERLAY"
                 patch_color.inputs[0].default_value = 1.0
                 patch_color.label = "Moss patch world overlay"
@@ -3294,9 +3398,9 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 patch_color.location = (500, 480)
                 # Snowdrop calls OverlayNoMask(projected, color): projected is
                 # the base and the authored diffuse is the overlay layer.
-                links.new(patch_overlay.outputs["Color"], patch_color.inputs[1])
-                links.new(diffuse_node.outputs["Color"], patch_color.inputs[2])
-                base_color_override = patch_color.outputs["Color"]
+                links.new(patch_overlay.outputs["Color"], patch_color.inputs[6])
+                links.new(diffuse_node.outputs["Color"], patch_color.inputs[7])
+                base_color_override = patch_color.outputs[2]
                 material["afop_world_overlay"] = patch_overlay_path
             for link in list(shader.inputs["Metallic"].links):
                 links.remove(link)
@@ -3342,40 +3446,44 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 primary_b = tint_node("myPrimaryTintB", "Primary Tint B", -80, 1060)
                 secondary_a = tint_node("mySecondaryTintA", "Secondary Tint A", -80, 1180)
                 secondary_b = tint_node("mySecondaryTintB", "Secondary Tint B", -80, 1300)
-                primary_mix = nodes.new("ShaderNodeMixRGB")
+                primary_mix = nodes.new("ShaderNodeMix")
+                primary_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 primary_mix.label = "Primary gear tint variant"
                 primary_mix.name = primary_mix.label
                 primary_mix.location = (180, 980)
                 links.new(variant.outputs["Result"], primary_mix.inputs[0])
-                links.new(primary_b.outputs[0], primary_mix.inputs[1])
-                links.new(primary_a.outputs[0], primary_mix.inputs[2])
-                secondary_mix = nodes.new("ShaderNodeMixRGB")
+                links.new(primary_b.outputs[0], primary_mix.inputs[6])
+                links.new(primary_a.outputs[0], primary_mix.inputs[7])
+                secondary_mix = nodes.new("ShaderNodeMix")
+                secondary_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 secondary_mix.label = "Secondary gear tint variant"
                 secondary_mix.name = secondary_mix.label
                 secondary_mix.location = (180, 1180)
                 links.new(variant.outputs["Result"], secondary_mix.inputs[0])
-                links.new(secondary_b.outputs[0], secondary_mix.inputs[1])
-                links.new(secondary_a.outputs[0], secondary_mix.inputs[2])
-                family_mix = nodes.new("ShaderNodeMixRGB")
+                links.new(secondary_b.outputs[0], secondary_mix.inputs[6])
+                links.new(secondary_a.outputs[0], secondary_mix.inputs[7])
+                family_mix = nodes.new("ShaderNodeMix")
+                family_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 family_mix.label = "Primary / secondary gear tint"
                 family_mix.name = family_mix.label
                 family_mix.location = (420, 1040)
                 links.new(region_channels.outputs["Green"], family_mix.inputs[0])
-                links.new(primary_mix.outputs["Color"], family_mix.inputs[1])
-                links.new(secondary_mix.outputs["Color"], family_mix.inputs[2])
+                links.new(primary_mix.outputs[2], family_mix.inputs[6])
+                links.new(secondary_mix.outputs[2], family_mix.inputs[7])
                 tint_strength = _math_node(
                     nodes, "MULTIPLY", "Gear tint region strength", 180, 760, 4.0
                 )
                 links.new(region_channels.outputs["Blue"], tint_strength.inputs[0])
-                gear_overlay = nodes.new("ShaderNodeMixRGB")
+                gear_overlay = nodes.new("ShaderNodeMix")
+                gear_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 gear_overlay.blend_type = "OVERLAY"
                 gear_overlay.label = "Wildlife gear region tint"
                 gear_overlay.name = gear_overlay.label
                 gear_overlay.location = (700, 560)
                 links.new(tint_strength.outputs[0], gear_overlay.inputs[0])
-                links.new(diffuse_node.outputs["Color"], gear_overlay.inputs[1])
-                links.new(family_mix.outputs["Color"], gear_overlay.inputs[2])
-                base_color_override = gear_overlay.outputs["Color"]
+                links.new(diffuse_node.outputs["Color"], gear_overlay.inputs[6])
+                links.new(family_mix.outputs[2], gear_overlay.inputs[7])
+                base_color_override = gear_overlay.outputs[2]
 
             detail_path = gear_aux.get("DetailNormal")
             detail = _aux_image_node(
@@ -3454,21 +3562,23 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             vegetation_detail_x = None
             detail_selection = None
             if detail_a is not None and detail_b is not None and mask_separate is not None:
-                detail_selection = nodes.new("ShaderNodeMixRGB")
+                detail_selection = nodes.new("ShaderNodeMix")
+                detail_selection.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 detail_selection.label = "Material B selects vegetation detail"
                 detail_selection.name = detail_selection.label
                 detail_selection.location = (-80, -870)
                 links.new(mask_separate.outputs["Blue"], detail_selection.inputs[0])
-                links.new(detail_a.outputs["Color"], detail_selection.inputs[1])
-                links.new(detail_b.outputs["Color"], detail_selection.inputs[2])
-                alpha_selection = nodes.new("ShaderNodeMixRGB")
+                links.new(detail_a.outputs["Color"], detail_selection.inputs[6])
+                links.new(detail_b.outputs["Color"], detail_selection.inputs[7])
+                alpha_selection = nodes.new("ShaderNodeMix")
+                alpha_selection.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 alpha_selection.label = "Vegetation detail X selection"
                 alpha_selection.location = (-80, -1040)
                 links.new(mask_separate.outputs["Blue"], alpha_selection.inputs[0])
-                links.new(detail_a.outputs["Alpha"], alpha_selection.inputs[1])
-                links.new(detail_b.outputs["Alpha"], alpha_selection.inputs[2])
+                links.new(detail_a.outputs["Alpha"], alpha_selection.inputs[6])
+                links.new(detail_b.outputs["Alpha"], alpha_selection.inputs[7])
                 vegetation_detail = detail_selection
-                vegetation_detail_x = alpha_selection.outputs["Color"]
+                vegetation_detail_x = alpha_selection.outputs[2]
             elif single_detail is not None:
                 vegetation_detail = single_detail
                 vegetation_detail_x = single_detail.outputs["Alpha"]
@@ -3502,14 +3612,15 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 tint.outputs[0].default_value = (
                     *_color_parameter(parameters.get("myTint"), (0.5,) * 3), 1.0
                 )
-                tint_overlay = nodes.new("ShaderNodeMixRGB")
+                tint_overlay = nodes.new("ShaderNodeMix")
+                tint_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 tint_overlay.blend_type = "OVERLAY"
                 tint_overlay.inputs[0].default_value = 1.0
                 tint_overlay.label = "Snowdrop vegetation OverlayNoMask"
                 tint_overlay.name = tint_overlay.label
-                links.new(diffuse_node.outputs["Color"], tint_overlay.inputs[1])
-                links.new(tint.outputs[0], tint_overlay.inputs[2])
-                base_color_override = tint_overlay.outputs["Color"]
+                links.new(diffuse_node.outputs["Color"], tint_overlay.inputs[6])
+                links.new(tint.outputs[0], tint_overlay.inputs[7])
+                base_color_override = tint_overlay.outputs[2]
             bio = _aux_image_node(
                 nodes, links, texture_files, bio_path,
                 "Vegetation Bioluminescence", -520, -1440, non_color=False,
@@ -3529,7 +3640,7 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 )
                 links.new(bio.outputs["Color"], hue.inputs["Color"])
                 emission_input = (
-                    shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+                    shader.inputs.get("Emission Color")
                 )
                 if emission_input is not None:
                     links.new(hue.outputs["Color"], emission_input)
@@ -3593,15 +3704,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 )
                 links.new(projected_uv.outputs["Vector"], projected_scale.inputs["Vector"])
                 links.new(projected_scale.outputs["Vector"], projected.inputs["Vector"])
-                projected_overlay = nodes.new("ShaderNodeMixRGB")
+                projected_overlay = nodes.new("ShaderNodeMix")
+                projected_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 projected_overlay.blend_type = "OVERLAY"
                 projected_overlay.inputs[0].default_value = 1.0
                 projected_overlay.label = "Moss projected OverlayNoMask"
                 projected_overlay.name = projected_overlay.label
                 projected_overlay.location = (100, 500)
-                links.new(projected.outputs["Color"], projected_overlay.inputs[1])
-                links.new(diffuse_node.outputs["Color"], projected_overlay.inputs[2])
-                moss_base = projected_overlay.outputs["Color"]
+                links.new(projected.outputs["Color"], projected_overlay.inputs[6])
+                links.new(diffuse_node.outputs["Color"], projected_overlay.inputs[7])
+                moss_base = projected_overlay.outputs[2]
                 material["afop_projected_overlay"] = projected_path
             tint = nodes.new("ShaderNodeRGB")
             tint.label = "Authored moss-card overlay"
@@ -3611,15 +3723,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 *_color_parameter(parameters.get("myColorOverlay"), (0.5,) * 3),
                 1.0,
             )
-            tint_overlay = nodes.new("ShaderNodeMixRGB")
+            tint_overlay = nodes.new("ShaderNodeMix")
+            tint_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
             tint_overlay.blend_type = "OVERLAY"
             tint_overlay.inputs[0].default_value = 1.0
             tint_overlay.label = "Moss color OverlayNoMask"
             tint_overlay.name = tint_overlay.label
             tint_overlay.location = (500, 500)
-            links.new(moss_base, tint_overlay.inputs[1])
-            links.new(tint.outputs[0], tint_overlay.inputs[2])
-            base_color_override = tint_overlay.outputs["Color"]
+            links.new(moss_base, tint_overlay.inputs[6])
+            links.new(tint.outputs[0], tint_overlay.inputs[7])
+            base_color_override = tint_overlay.outputs[2]
 
             bio_path = auxiliary.get("Bioluminescence")
             bio = _aux_image_node(
@@ -3627,19 +3740,20 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 "Moss Card Bioluminescence", -520, -1420, non_color=False,
             )
             if bio is not None:
-                bio_overlay = nodes.new("ShaderNodeMixRGB")
+                bio_overlay = nodes.new("ShaderNodeMix")
+                bio_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 bio_overlay.blend_type = "OVERLAY"
                 bio_overlay.inputs[0].default_value = 1.0
                 bio_overlay.label = "Moss bio OverlayNoMask"
                 bio_overlay.name = bio_overlay.label
                 bio_overlay.location = (300, -1420)
-                links.new(bio.outputs["Color"], bio_overlay.inputs[1])
-                links.new(tint.outputs[0], bio_overlay.inputs[2])
+                links.new(bio.outputs["Color"], bio_overlay.inputs[6])
+                links.new(tint.outputs[0], bio_overlay.inputs[7])
                 emission_input = (
-                    shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+                    shader.inputs.get("Emission Color")
                 )
                 if emission_input is not None:
-                    links.new(bio_overlay.outputs["Color"], emission_input)
+                    links.new(bio_overlay.outputs[2], emission_input)
                 strength_input = shader.inputs.get("Emission Strength")
                 if strength_input is not None:
                     strength_input.default_value = max(
@@ -3717,13 +3831,14 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 links.new(blend_mask_channels.outputs["Red"], blend_amount.inputs[0])
                 blend_factor = blend_amount.outputs[0]
             if blend_factor is not None and color_base is not None and color_blend is not None:
-                color_mix = nodes.new("ShaderNodeMixRGB")
+                color_mix = nodes.new("ShaderNodeMix")
+                color_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 color_mix.label = "Blend base and layer color"
                 color_mix.name = color_mix.label
                 color_mix.location = (120, 600)
                 links.new(blend_factor, color_mix.inputs[0])
-                links.new(color_base.outputs["Color"], color_mix.inputs[1])
-                links.new(color_blend.outputs["Color"], color_mix.inputs[2])
+                links.new(color_base.outputs["Color"], color_mix.inputs[6])
+                links.new(color_blend.outputs["Color"], color_mix.inputs[7])
 
                 tint = nodes.new("ShaderNodeRGB")
                 tint.label = "Authored blend-material tint"
@@ -3736,29 +3851,32 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 neutral = nodes.new("ShaderNodeRGB")
                 neutral.label = "Neutral overlay"
                 neutral.outputs[0].default_value = (0.5, 0.5, 0.5, 1.0)
-                tint_fade = nodes.new("ShaderNodeMixRGB")
+                tint_fade = nodes.new("ShaderNodeMix")
+                tint_fade.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 tint_fade.label = "Fade tint over blend layer"
                 tint_fade.location = (320, 820)
                 links.new(blend_factor, tint_fade.inputs[0])
-                links.new(tint.outputs[0], tint_fade.inputs[1])
-                links.new(neutral.outputs[0], tint_fade.inputs[2])
-                tint_select = nodes.new("ShaderNodeMixRGB")
+                links.new(tint.outputs[0], tint_fade.inputs[6])
+                links.new(neutral.outputs[0], tint_fade.inputs[7])
+                tint_select = nodes.new("ShaderNodeMix")
+                tint_select.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 tint_select.label = "Tint base only"
                 tint_select.location = (500, 820)
                 tint_select.inputs[0].default_value = _float_parameter(
                     parameters.get("myTintBaseOnly"), 1.0
                 )
-                links.new(tint.outputs[0], tint_select.inputs[1])
-                links.new(tint_fade.outputs["Color"], tint_select.inputs[2])
-                color_overlay = nodes.new("ShaderNodeMixRGB")
+                links.new(tint.outputs[0], tint_select.inputs[6])
+                links.new(tint_fade.outputs[2], tint_select.inputs[7])
+                color_overlay = nodes.new("ShaderNodeMix")
+                color_overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 color_overlay.blend_type = "OVERLAY"
                 color_overlay.inputs[0].default_value = 1.0
                 color_overlay.label = "Blend material OverlayNoMask"
                 color_overlay.name = color_overlay.label
                 color_overlay.location = (700, 600)
-                links.new(color_mix.outputs["Color"], color_overlay.inputs[1])
-                links.new(tint_select.outputs["Color"], color_overlay.inputs[2])
-                base_color_override = color_overlay.outputs["Color"]
+                links.new(color_mix.outputs[2], color_overlay.inputs[6])
+                links.new(tint_select.outputs[2], color_overlay.inputs[7])
+                base_color_override = color_overlay.outputs[2]
                 if diffuse_node is None:
                     links.new(base_color_override, shader.inputs["Base Color"])
 
@@ -3832,21 +3950,23 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 and blend_factor is not None
                 and base_material_channels is not None
             ):
-                normal_mix = nodes.new("ShaderNodeMixRGB")
+                normal_mix = nodes.new("ShaderNodeMix")
+                normal_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 normal_mix.label = "Blend packed base/layer normals"
                 normal_mix.location = (100, -1120)
                 links.new(blend_factor, normal_mix.inputs[0])
-                links.new(normal_base.outputs["Color"], normal_mix.inputs[1])
-                links.new(normal_blend.outputs["Color"], normal_mix.inputs[2])
-                normal_x_mix = nodes.new("ShaderNodeMixRGB")
+                links.new(normal_base.outputs["Color"], normal_mix.inputs[6])
+                links.new(normal_blend.outputs["Color"], normal_mix.inputs[7])
+                normal_x_mix = nodes.new("ShaderNodeMix")
+                normal_x_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 normal_x_mix.label = "Blend packed normal X"
                 normal_x_mix.location = (100, -1300)
                 links.new(blend_factor, normal_x_mix.inputs[0])
-                links.new(normal_base.outputs["Alpha"], normal_x_mix.inputs[1])
-                links.new(normal_blend.outputs["Alpha"], normal_x_mix.inputs[2])
+                links.new(normal_base.outputs["Alpha"], normal_x_mix.inputs[6])
+                links.new(normal_blend.outputs["Alpha"], normal_x_mix.inputs[7])
                 layer = _packed_detail_layer(
-                    nodes, links, normal_mix.outputs["Color"],
-                    normal_x_mix.outputs["Color"], detail, detail.outputs["Alpha"],
+                    nodes, links, normal_mix.outputs[2],
+                    normal_x_mix.outputs[2], detail, detail.outputs["Alpha"],
                     base_material_channels.outputs["Blue"],
                     _float_parameter(parameters.get("myDetailIntensity"), 1.0),
                     "Blend material detail normal (RNM)", 1480, -300,
@@ -3865,7 +3985,7 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             is_basic_emissive
             or is_rustymetal
             or is_rustymetal_vcoverlay
-            or is_navi_skin
+            or "navi_skin" in traits           # (a skin shader found by its source keeps the generic detail normal)
             or is_wildlife_skin
             or is_wildlife_fur
             or is_medusa_skin
@@ -3999,7 +4119,7 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             )
             if generic_emission is not None:
                 emission_input = (
-                    shader.inputs.get("Emission Color") or shader.inputs.get("Emission")
+                    shader.inputs.get("Emission Color")
                 )
                 if emission_input is not None:
                     links.new(generic_emission.outputs["Color"], emission_input)
@@ -4055,20 +4175,20 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 float(overlay_value[2]),
                 1.0,
             )
-            overlay = nodes.new("ShaderNodeMixRGB")
+            overlay = nodes.new("ShaderNodeMix")
+            overlay.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
             overlay.blend_type = "OVERLAY"
             overlay.inputs[0].default_value = 1.0
             overlay.label = "Snowdrop OverlayNoMask"
             overlay.name = overlay.label
             overlay.location = (55, -980)
-            links.new(emission_texture.outputs["Color"], overlay.inputs[1])
-            links.new(overlay_color.outputs[0], overlay.inputs[2])
+            links.new(emission_texture.outputs["Color"], overlay.inputs[6])
+            links.new(overlay_color.outputs[0], overlay.inputs[7])
             emission_input = (
                 shader.inputs.get("Emission Color")
-                or shader.inputs.get("Emission")
             )
             if emission_input is not None:
-                links.new(overlay.outputs["Color"], emission_input)
+                links.new(overlay.outputs[2], emission_input)
             emission_scale = parameters.get("myEmissionScale", 1.0)
             if not isinstance(emission_scale, (int, float)):
                 emission_scale = 1.0
@@ -4154,15 +4274,16 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
             if base_color_override is not None:
                 links.new(base_color_override, shader.inputs["Base Color"])
             elif base_ao_output is not None:
-                ao_mix = nodes.new("ShaderNodeMixRGB")
+                ao_mix = nodes.new("ShaderNodeMix")
+                ao_mix.data_type = "RGBA"   # (the Mix node, colour mode: in place of the legacy MixRGB)
                 ao_mix.blend_type = "MULTIPLY"
                 ao_mix.inputs[0].default_value = 1.0
                 ao_mix.label = "Apply packed normal AO"
                 ao_mix.name = ao_mix.label
                 ao_mix.location = (55, 180)
-                links.new(diffuse_node.outputs["Color"], ao_mix.inputs[1])
-                links.new(base_ao_output, ao_mix.inputs[2])
-                links.new(ao_mix.outputs["Color"], shader.inputs["Base Color"])
+                links.new(diffuse_node.outputs["Color"], ao_mix.inputs[6])
+                links.new(base_ao_output, ao_mix.inputs[7])
+                links.new(ao_mix.outputs[2], shader.inputs["Base Color"])
             else:
                 links.new(diffuse_node.outputs["Color"], shader.inputs["Base Color"])
 
@@ -4262,12 +4383,105 @@ def assign_materials(skeletal_mesh, bindings, texture_files, source_path, lod_in
                 links.new(alpha_output, constant_opacity.inputs[0])
                 alpha_output = constant_opacity.outputs[0]
                 alpha_source = "diffuse+transmission-opacity"
+        if alpha_source == "diffuse" and binding.get("alpha_test_only") and diffuse_node is not None:
+            if not alpha_is_cutout(getattr(diffuse_node, "image", None)):
+                alpha_output = None            # (shading in the alpha, not a cut-out: a solid surface)
+                material["afop_alpha_source"] = "none: the colour alpha is only alpha-tested, and holds shading"
+            else:
+                alpha_test = _math_node(
+                    nodes, "GREATER_THAN", "Alpha test (cut-out)", 235, -570, ALPHA_TEST_REF - 1e-4
+                )
+                links.new(alpha_output, alpha_test.inputs[0])
+                alpha_output = alpha_test.outputs[0]
+                alpha_source = "diffuse-alpha-test"
         if alpha_output is not None:
             links.new(alpha_output, shader.inputs["Alpha"])
             _enable_alpha_blending(material)
             material["afop_alpha_source"] = alpha_source
 
+        if mask_separate is not None:
+            _follow_shader_channels(links, shader, mask_node, mask_separate, binding)
+        _viewport_display(material, shader)
         obj.data.materials.clear()
         obj.data.materials.append(material)
         assigned += 1
     return assigned
+
+
+_CH_SOCKET = {"R": "Red", "G": "Green", "B": "Blue"}
+
+
+def _viewport_display(material, shader):
+    """The material's Viewport Display values, which Solid view lights it with (it never reads the
+    nodes): Blender's defaults - roughness 0.4 - made every model look glossy there. The shader's
+    own values where they are fixed; where a texture drives them, not metal and fairly rough."""
+    try:
+        met, rough = shader.inputs.get("Metallic"), shader.inputs.get("Roughness")
+        material.metallic = float(met.default_value) if met is not None and not met.is_linked else 0.0
+        material.roughness = float(rough.default_value) if rough is not None and not rough.is_linked else 0.7
+    except Exception:                          # noqa: BLE001
+        pass
+
+
+def _mask_channels(sock, mask_node, mask_separate, depth=0):
+    """The mask channels that feed a socket, through any nodes."""
+    out = set()
+    if depth > 30:
+        return out
+    for l in sock.links:
+        n = l.from_node
+        if n == mask_separate:
+            out.add({"Red": "R", "Green": "G", "Blue": "B"}.get(l.from_socket.name, "?"))
+        elif n == mask_node:
+            out.add("A" if l.from_socket.name == "Alpha" else "RGB")
+        else:
+            for i in n.inputs:
+                out |= _mask_channels(i, mask_node, mask_separate, depth + 1)
+    return out
+
+
+def _follow_shader_channels(links, shader, mask_node, mask_separate, binding):
+    """Roughness and clear coat as the shader's own source has them (after any profile has built the
+    material): read from the channel it reads them from, set to the value it fixes them at, and not
+    taken from a mask channel it never uses for them. Checked over every deferred shader with a mask
+    texture (448): profiles wired roughness from R for vegetation that reads G, from G for wildlife
+    and fur that read R, from G for the player's arms that read B; skin_human's coat from A, which its
+    shader doesn't read. binding["rough_source"] / ["coat_source"]: shader_schema.output_source."""
+    src = binding.get("rough_source")
+    rough = shader.inputs.get("Roughness")
+    if src and rough is not None:
+        wired = _mask_channels(rough, mask_node, mask_separate)
+        kind = src[0]
+        want = None
+        if kind in ("constant", "parameter"):
+            value = src[1] if kind == "constant" else _float_parameter(
+                (binding.get("parameters") or {}).get(src[1]), src[2] if src[2] is not None else 0.5)
+            for l in list(rough.links):
+                links.remove(l)
+            rough.default_value = max(0.0, min(1.0, float(value)))
+        else:
+            if kind in ("channel", "base"):
+                want = src[1]
+            elif kind == "computed" and len(src[1]) == 1:
+                want = next(iter(src[1]))
+            used = {src[1]} if kind in ("channel", "base") else set(src[1])
+            if want is not None and wired != {want}:
+                for l in list(rough.links):
+                    links.remove(l)
+                links.new(mask_node.outputs["Alpha"] if want == "A" else mask_separate.outputs[_CH_SOCKET[want]], rough)
+            elif want is None and wired and not wired <= used:
+                for l in list(rough.links):
+                    links.remove(l)
+                rough.default_value = 0.5
+    coat_src = binding.get("coat_source")
+    for name, default in (("Coat Weight", 0.0), ("Coat Roughness", 0.03)):
+        sock = shader.inputs.get(name)
+        if sock is None or not sock.is_linked:
+            continue
+        wired = _mask_channels(sock, mask_node, mask_separate)
+        used = set() if not coat_src else ({coat_src[1]} if coat_src[0] in ("channel", "base") else
+                                           set(coat_src[1]) if coat_src[0] == "computed" else set())
+        if wired and not (wired & used):
+            for l in list(sock.links):
+                links.remove(l)
+            sock.default_value = default
