@@ -2,12 +2,12 @@
  "version": [
   0,
   2,
-  44
+  45
  ],
  "files": {
-  "README.md": "f398a3ea681b7d3ef1004db2e54b45550147a5acc4e91a041548d7f8790d7d68",
-  "__init__.py": "6c6ddc2fe9f95775836966d8987dd3dd169f7342f32920c113cb2857e41fc8fa",
-  "anim_io.py": "41004397f1d4418621895a5e83fc8c74bfb1708e8d833bec2815e84543c3f99a",
+  "README.md": "8217347208f9ee306cab64d5da7a5bde045ffad09a6f55009da720cf24d16393",
+  "__init__.py": "d99abb29cf928e93ddc8a7f7627fbfd77460c508fc4c207fb1d5e0c110c2b628",
+  "anim_io.py": "0c543ec3005aa7453696efb86b4ce5f5e8956e63d109504249ec3faf2938db1c",
   "animsys.py": "de27b5964bffbf7c049714cc96d5ef869f438efe93ddda88e67e35f5db84069f",
   "cloth_export.py": "b6eda4a47b593346d9bb0b8ed754757a596271a8213eb21b03d33dd2f0072c8d",
   "decl_io.py": "6e6e0eb1171802490d3b1f2aac6b471d15d9614ea3f95753ddc30708964425e3",

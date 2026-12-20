@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 2),
+    "version": (0, 2, 45),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -1617,6 +1617,14 @@ class BlenderMeshImporter:
         return _obj
     @staticmethod
     def parent_obj_to_armature(obj, armature, mesh):
+        # (the armature remembers the model file it was built from: animations read its skeleton
+        # from there when another model is the one loaded in the add-on - anim_io.file_skeleton)
+        try:
+            p = bpy.path.abspath(bpy.context.scene.SWOMT.AssetPath)
+            if p and os.path.isfile(p) and armature is not None:
+                armature["amt_mmb"] = p
+        except Exception:
+            pass
         # Skip the armature modifier for meshes with no bone slots.
         if not mesh.mesh_bones:
             obj.parent = armature

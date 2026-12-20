@@ -183,6 +183,10 @@ exactly with the half-size mip stored before it. Converted copies go to a new fo
 textures. BC1 textures are marked opaque, as the game treats them: BC1's see-through texels are
 black in colour and only appeared as holes in Blender.
 
+## Animations go on a model's armature whatever model is loaded (0.2.45)
+
+Importing an animation read the armature's skeleton from the model loaded in the add-on, so it failed ("the armature 'wl_banshee_01' isn't the model loaded in the add-on") when another model had been imported since, or the scene had been saved and opened again. An armature now keeps the model file it was built from and its skeleton is read from there. An armature made by an earlier version has no file kept: its model is found by the armature's name in the game folder, or pulled from the game.
+
 ## Release holds only what the add-on runs (0.2.44)
 
 The release zip no longer carries files the add-on never loads: the whole-game scan scripts (`amt_sweep.py`, `amt_truth.py`) and the clip-format specification only they use, the Oodle decoder's Rust source and build script, and a `.gitignore`. They stay with the tool's source. The decoder libraries themselves are unchanged, with their licences in `native/LICENSE.txt`.

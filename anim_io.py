@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import sys
 import threading
 
@@ -144,8 +145,21 @@ def _mat_quat(R):
 # ---------------------------------------------------------------------- the skeleton
 def file_skeleton(arm):
     """The .mmb skeleton the armature was built from: (names, local 4x4s as the file has them,
-    parent indexes). The model loaded in the add-on, when it is this armature's; else None."""
+    parent indexes). The model loaded in the add-on when it is this armature's; else the model file the
+    armature was built from (kept on it at import), else the model of the armature's name in the game
+    folder or the game (a scene saved and opened again, or another model loaded since); else None."""
     a = getattr(_pkg(), "asset", None)
+    sk = _skeleton_of(a, arm)
+    if sk is not None:
+        return sk
+    for path in _model_files_for(arm):
+        sk = _skeleton_of(_parsed(path), arm)
+        if sk is not None:
+            return sk
+    return None
+
+
+def _skeleton_of(a, arm):
     bones = getattr(a, "bones", None)
     if not bones:
         return None
@@ -156,6 +170,65 @@ def file_skeleton(arm):
     mats = [np.array(b.matrix, np.float64) for b in bones]
     pars = [-1 if b.parent_index in (65535, -1) else int(b.parent_index) for b in bones]
     return names, mats, pars
+
+
+_PARSED = {}
+
+
+def _parsed(path):
+    """A model file parsed (bones only are used), kept while the file is unchanged."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (os.path.normcase(os.path.abspath(path)), st.st_mtime_ns, st.st_size)
+    if key not in _PARSED:
+        try:
+            from . import scene_sync as _ss
+            with open(path, "rb") as fh:
+                _PARSED[key] = _ss.parse_bytes(fh.read())
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] {e}")
+            _PARSED[key] = None
+        while len(_PARSED) > 8:
+            _PARSED.pop(next(iter(_PARSED)))
+    return _PARSED[key]
+
+
+def _model_files_for(arm):
+    """Model files the armature could have been built from, best first: the one kept on it at import,
+    the add-on's current model file, then <armature name>.mmb in the game folder or pulled from the game."""
+    out = []
+    kept = arm.get("amt_mmb") if hasattr(arm, "get") else None
+    if kept:
+        out.append(bpy.path.abspath(str(kept)))
+    try:
+        cur = bpy.path.abspath(bpy.context.scene.SWOMT.AssetPath)
+        if cur:
+            out.append(cur)
+    except Exception:                          # noqa: BLE001
+        pass
+    stem = re.sub(r"\.\d{3}$", "", arm.name)     # (Blender's .001 on a second copy)
+    try:
+        from . import game_pull as GP
+        if GP.ready():
+            hits = [h for h in GP.search(stem + ".mmb", ext=".mmb", limit=20)
+                    if os.path.basename(str(h[0] if isinstance(h, (tuple, list)) else h)).lower() == stem.lower() + ".mmb"]
+            root = GP.out_root_for()
+            for h in hits[:2]:
+                rel = str(h[0] if isinstance(h, (tuple, list)) else h)
+                p = GP.pull(rel, root) if root else None     # (the game folder's copy if it has one)
+                if p and os.path.isfile(str(p)):
+                    out.append(str(p))
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] {e}")
+    seen, res = set(), []
+    for p in out:
+        k = os.path.normcase(os.path.abspath(p))
+        if k not in seen and os.path.isfile(p):
+            seen.add(k)
+            res.append(p)
+    return res
 
 
 def file_worlds(mats, pars):
