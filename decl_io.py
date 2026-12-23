@@ -168,6 +168,39 @@ def get_bone_weights(lod, raw_mesh_file):
     return out
 
 
+def most_influences(lod, raw_mesh_file):
+    """The most lanes any vertex of the LOD uses: a lane counts when it has a weight or names a bone
+    other than slot 0 (the header's 'most bone influences'). None when the mesh has no weight lanes
+    or the rows can't be read at once."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    mesh = lod.parent_mesh
+    _pos, we, ie, _scale = _plan(mesh)
+    if not we or not ie or not lod.vertex_count:
+        return None
+    stride = mesh.vertex_stride
+    raw_mesh_file.seek(lod.vertex_data_offset_a)
+    block = raw_mesh_file.read(lod.vertex_count * stride)
+    n = lod.vertex_count
+    if len(block) != n * stride:
+        return None
+    for e in list(we) + list(ie):
+        code, count, size = LAYOUTS[e['format']]
+        if e['offset'] is None or e['offset'] < 0 or e['offset'] + size > stride:
+            return None
+    R = np.frombuffer(block, np.uint8, n * stride).reshape(n, stride)
+
+    def lanes(e):
+        code, count, size = LAYOUTS[e['format']]
+        return R[:, e['offset']:e['offset'] + size].copy().view(_NP_CODE[code]).reshape(n, count)
+    W = np.concatenate([lanes(e) for e in we], axis=1)
+    I = np.concatenate([lanes(e) for e in ie], axis=1)
+    k = min(W.shape[1], I.shape[1])
+    return int(((W[:, :k] > 0) | (I[:, :k] != 0)).sum(axis=1).max())
+
+
 _NP_CODE = {'B': '<u1', 'b': '<i1', 'H': '<u2', 'h': '<i2', 'f': '<f4'}
 
 

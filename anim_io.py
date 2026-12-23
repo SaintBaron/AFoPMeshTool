@@ -148,6 +148,25 @@ def file_skeleton(arm):
     parent indexes). The model loaded in the add-on when it is this armature's; else the model file the
     armature was built from (kept on it at import), else the model of the armature's name in the game
     folder or the game (a scene saved and opened again, or another model loaded since); else None."""
+    # the file kept on the armature comes first when it isn't the add-on's current model: two models
+    # can share every bone name with other proportions (the male and female bodies), and the loaded
+    # one would pass for this armature's
+    kept = arm.get("amt_mmb") if hasattr(arm, "get") else None
+    if kept:
+        kp = bpy.path.abspath(str(kept))
+        try:
+            cur = bpy.path.abspath(bpy.context.scene.SWOMT.AssetPath)
+        except Exception:                      # noqa: BLE001
+            cur = ""
+        if os.path.isfile(kp) and os.path.normcase(os.path.abspath(kp)) != os.path.normcase(os.path.abspath(cur or "")):
+            sk = _skeleton_of(_parsed(kp), arm)
+            if sk is not None:
+                # (unless the loaded model has more of the armature's bones: this model exported
+                # since under a new name, with bones added)
+                have = {b.name for b in arm.data.bones}
+                other = _skeleton_of(getattr(_pkg(), "asset", None), arm)
+                if other is None or len(have & set(other[0])) <= len(have & set(sk[0])):
+                    return sk
     a = getattr(_pkg(), "asset", None)
     sk = _skeleton_of(a, arm)
     if sk is not None:
@@ -2343,6 +2362,7 @@ class AMTAnimFilterClear(bpy.types.Operator):
     """Clear the animation filters: show every clip found"""
     bl_idname = "amt.anim_filter_clear"
     bl_label = "Clear Filters"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         sc = context.scene

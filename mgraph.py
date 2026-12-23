@@ -30,8 +30,10 @@ import os
 import re
 
 try:
+    from . import dest as DEST
     from . import ffbv2 as F
 except ImportError:          # (tests import this file on its own)
+    import dest as DEST
     import ffbv2 as F
 
 MESH_TYPES = ("prefab:MeshSkinned", "prefab:MeshNormal")
@@ -98,6 +100,25 @@ def strip_mod(stem):
     """'head_MOD' / 'head_MOD2' -> 'head'."""
     m = _MOD_RE.match(stem or "")
     return m.group(1) if m else (stem or "")
+
+
+def mod_path(path, on=True):
+    """The path with '_MOD' at the end of the file's name (before its ending), or without it:
+    'x.juice' <-> 'x_MOD.juice'. A name that already has it isn't given a second."""
+    d, base = os.path.split(path)
+    stem, ext = os.path.splitext(base)
+    if not stem:
+        return path
+    return os.path.join(d, strip_mod(stem) + ("_MOD" if on else "") + ext)
+
+
+def same_game_file(a, b):
+    """Whether two files on disk are the same file to the game: the same path from the game's
+    folders, a _MOD at the end of the name aside. None when `a` isn't under a game folder at all."""
+    ra, rb = DEST.game_path(mod_path(a, False)), DEST.game_path(mod_path(b, False))
+    if not ra:
+        return None
+    return bool(rb) and ra.lower() == rb.lower()
 
 
 def model_stem(path):
@@ -347,6 +368,7 @@ class GraphFile:
         self.out = text_path(self.path)
         self.doc = doc
         self.dirty = False
+        self._shipped = self._id_state()       # (what the file came with: the game's own files can have these)
         self._remember(self.path, raw)
 
     def _remember(self, path, data):
@@ -434,9 +456,37 @@ class GraphFile:
         self.doc = doc
         self.dirty = True
 
+    def _id_state(self):
+        """-> (ids used more than once, whether the id counter is behind the highest id)."""
+        try:
+            ids = self.doc.all_ids()
+            seen, dup = set(), set()
+            for i in ids:
+                (dup if i in seen else seen).add(i)
+            return frozenset(dup), bool(ids) and self.doc.last_id() < max(ids)
+        except Exception:                      # noqa: BLE001
+            return frozenset(), False
+
     def check(self):
-        """[(level, message)]: 'error' would break the file, 'warn' is unusual for the game."""
-        return self.doc.check()
+        """[(level, message)]: 'error' would break the file, 'warn' is unusual for the game.
+        Some of the game's own graphs come with an id used in two of their nested graphs, or with an
+        id counter behind their highest id. The game loads them, so what a file came with is a
+        warning; only what an edit added is an error."""
+        was_dup, was_low = getattr(self, "_shipped", (frozenset(), False))
+        now_dup, _low = self._id_state()
+        out = []
+        for lvl, msg in self.doc.check():
+            if lvl == "error" and msg.startswith("duplicate node ids"):
+                new = sorted(now_dup - was_dup)
+                if new:
+                    out.append(("error", "duplicate node ids %s" % new[:10]))
+                if now_dup & was_dup:
+                    out.append(("warn", "as the file came: %d node id(s) used in more than one of its nested graphs" % len(now_dup & was_dup)))
+            elif lvl == "error" and msg.startswith("lastNodeId") and was_low:
+                out.append(("warn", "as the file came: " + msg))
+            else:
+                out.append((lvl, msg))
+        return out
 
     # -- reading --------------------------------------------------------------------------------------
     def ids(self):
@@ -765,7 +815,6 @@ def find_game_file(near, rel):
 #   "Fuzz Amount" (45 shaders): a cloth sheen. Off is 0.
 LOOK_OVERLAY = ("color overlay", "colour overlay", "tint", "overlay", "base color overlay", "overlay color", "coloroverlay")
 LOOK_OFF = ("detail strength", "detail intensity", "detail normal strength", "fuzz amount")
-LOOK_AUTO = LOOK_OVERLAY + LOOK_OFF
 
 # what the user saved as a shader's own look: {shader file name, lower case: {label, lower case: text}}
 # (kept by graph_ui in the tool's settings file; used before the rules above)
@@ -865,7 +914,7 @@ def missing_shaders(gf, nids, shaders=None):
 
 
 # ---- textures --------------------------------------------------------------------------------------------
-GAME_TOPS = ("blue", "snowdrop", "dlc1", "dlc2", "dlc3", "rogue")
+GAME_TOPS = DEST.GAME_TOPS
 TEXTURE_EXTS = (".dds", ".png", ".tga")
 
 
@@ -878,11 +927,7 @@ def game_path(path, graph_path=None):
     """The path the game loads a file by ('blue/...'), from where it sits on disk: from its top
     folder (blue, snowdrop, dlc1-3, rogue) down. None when the file isn't under one (a path that
     doesn't start with one of those folders is nowhere the game looks)."""
-    parts = os.path.abspath(real_of_bak(path)).replace("\\", "/").split("/")
-    for i in range(len(parts) - 1, -1, -1):
-        if parts[i].lower() in GAME_TOPS:
-            return "/".join(parts[i:])
-    return None
+    return DEST.game_path(real_of_bak(path))
 
 
 def _tstem(path):
@@ -1435,7 +1480,231 @@ def sync_model(gf, old_stem, new_stem, changes, new_model_rel=None, original=Non
         for nid in mine:
             if rebase_bounds(gf, nid, ch.was_bounds, ch.now_bounds):
                 log.append(f"node {nid} ({ch.now_name}): bounds updated")
+    _follow_elsewhere(gf, stems, refs, changes, old_stem, new_stem, new_model_rel, log)
     return log
+
+
+def models_named(gf):
+    """Every model file the graph's top-level nodes name -> {normalised path: {"path": as written,
+    "mesh": [mesh node ids], "other": [ids of other nodes naming it: a skeleton, a collision join...]}}."""
+    out = {}
+    for nid in gf.ids():
+        mesh = gf.type(nid) in MESH_TYPES
+        for f, v in gf.node(nid).items():
+            if not (v and v[0] == "str" and v[1].lower().endswith(".mmb")):
+                continue
+            d = out.setdefault(norm(v[1]), {"path": v[1], "mesh": [], "other": []})
+            key = "mesh" if (mesh and f == "ModelFile") else "other"
+            if nid not in d[key]:
+                d[key].append(nid)
+    return out
+
+
+def add_model(gf, model_rel, meshes, prefer_stems=()):
+    """Has the graph draw another model: a mesh node for each of its meshes that has geometry and no
+    node yet, copied from a mesh node the graph already has (one of `prefer_stems`' - the loaded
+    model's - when there is one), so it starts with that node's shader, textures and skeleton, with
+    this model's file, the mesh's name and its own bounds. `meshes`: [(name, plain bounds or None)].
+    -> ([new node ids], [lines])."""
+    nodes = gf.mesh_nodes()
+    if not nodes:
+        raise ValueError("this graph has no mesh node to copy from")
+    key = norm(model_rel)
+    have = {_sval(gf.node(i).get("MeshName")) for i in nodes if norm(_sval(gf.node(i).get("ModelFile"))) == key}
+    mine = gf.nodes_for_model(prefer_stems) if prefer_stems else []
+    pool = mine or nodes
+    # the node of a mesh drawn in the fewest passes: a plain one
+    count = collections.Counter((norm(_sval(gf.node(i).get("ModelFile"))), _sval(gf.node(i).get("MeshName"))) for i in pool)
+    tpl = min(pool, key=lambda i: (count[(norm(_sval(gf.node(i).get("ModelFile"))), _sval(gf.node(i).get("MeshName")))], pool.index(i)))
+    flag = (gf.node(tpl).get("ModelFile") or ("str", "", ""))[2]
+    new, skipped = [], 0
+    for name, bounds in meshes:
+        if not bounds or name in have:
+            skipped += 1
+            continue
+        nid = gf.duplicate(tpl)
+        gf.doc.set_field(nid, "ModelFile", ("str", model_rel, flag))
+        gf.doc.set_field(nid, "MeshName", ("str", name, ""))
+        set_plain_bounds(gf, nid, bounds)
+        have.add(name)
+        new.append(nid)
+    base = os.path.basename(model_rel)
+    if not new:
+        return [], [f"{base}: nothing added - the graph already draws its meshes" if have else f"{base}: nothing added - it has no mesh with geometry"]
+    tname = _sval(gf.node(tpl).get("MeshName")) or f"node {tpl}"
+    return new, [f"Added {base} to the graph: {len(new)} mesh node(s), copied from '{tname}' (its shader, textures and skeleton: "
+                 "change them under More > Advanced editing if this model needs its own)"]
+
+
+def _interface(gf, nid):
+    """A node that is the graph's own way in or out: never removed with a model."""
+    short = (gf.type(nid) or "").split(":")[-1]
+    return short.startswith("GraphObject") or short.endswith(("Inputs", "Outputs"))
+
+
+def plan_remove_model(gf, path):
+    """What taking a model out of the graph removes: its mesh nodes, the other nodes that name it
+    (its skeleton, collision joins), and every node that feeds only those (their constants, a
+    material or transform made just for them). A node that anything else in the graph still uses is
+    kept, so the other models lose nothing.
+    -> ([ids to remove], [(id, why it is kept)])."""
+    d = models_named(gf).get(norm(path))
+    if not d:
+        return [], []
+    outs = {i: set() for i in gf.ids()}        # (who each node feeds, from one pass over the connections)
+    for a, _sp, b, _dp in gf.doc.connections():
+        if a in outs:
+            outs[a].add(b)
+    gone = set(d["mesh"])
+    # (another model's mesh node can name this model in a field of its own: it is that model's, and stays)
+    naming = [i for i in d["other"] if i not in gone and not gf.is_mesh(i)]
+    changed = True
+    while changed:
+        changed = False
+        for i in naming:                       # (a node about this model that nothing else uses)
+            if i not in gone and outs[i] <= gone:
+                gone.add(i)
+                changed = True
+        for i, to in outs.items():             # (a node that feeds only what is going)
+            if i in gone or not to or not to <= gone or _interface(gf, i):
+                continue
+            gone.add(i)
+            changed = True
+    kept = []
+    for i in naming:
+        if i not in gone:
+            users = sorted(outs[i] - gone)
+            kept.append((i, f"{gf.label(i)} names this model but still feeds {len(users)} other node(s) "
+                            f"(first: {gf.label(users[0])})"))
+    return sorted(gone), kept
+
+
+def remove_model(gf, path):
+    """Takes a model out of the graph (see plan_remove_model). -> ([ids removed], [(id, why kept)])."""
+    ids, kept = plan_remove_model(gf, path)
+    removed = []
+    for i in ids:
+        if i in gf.doc._index():
+            removed += gf.remove(i)
+    return sorted(set(removed)), kept
+
+
+COLL_JOIN = "SkinnedMeshCollJoin"      # (joins a physics shape to a mesh of a model: modelFile + meshName)
+
+
+def _nested_nodes(root):
+    """The nodes of the graphs inside a graph (a Group node's own graph, the graph of a local
+    compound): yields (where, the node's own list of (key, value)), which can be changed in place."""
+    def walk(node, depth, where):
+        if node is None or node[0] != "S" or depth > 12:
+            return
+        D = F._bg_fields(node)
+        nb = D.get("nodesById")
+        if nb is not None and nb[0] == "S":
+            for _k, v in nb[1]:
+                if not (v and v[0] == "S"):
+                    continue
+                if depth > 0:
+                    yield where, v[1]
+                for k2, val in v[1]:
+                    f = k2[1] if (k2 and k2[0] == "k") else None
+                    if f and val and val[0] == "S" and (f == "graph" or "nodesById" in F._bg_fields(val)):
+                        yield from walk(val, depth + 1, "a group")
+        lc = D.get("locComp")
+        if lc and lc[0] == "S":
+            for _k, v_ in lc[1]:
+                if v_ and v_[0] == "S":
+                    yield from walk(F._bg_fields(v_).get("graph"), depth + 1, "a local compound")
+    yield from walk(root, 0, "")
+
+
+def _follow_elsewhere(gf, stems, refs, changes, old_stem, new_stem, new_model_rel, log):
+    """The places a model and its meshes are named outside the top-level mesh nodes (from the scan of
+    the game's 22,750 graph objects): mesh nodes inside a group or a local compound (about 45 graphs),
+    the mesh a SkinnedMeshCollJoin joins its physics shape to (131 graphs), and the model named as
+    the graph's custom LOD mesh (9 graphs). A rename follows there too; a removed mesh that is still
+    named there is said, not removed (those nodes aren't the tool's to take out)."""
+    renaming = new_stem.lower() != old_stem.lower() or bool(new_model_rel)
+    names = {ch.was_name: ch for ch in changes if not ch.added and (ch.removed or ch.now_name != ch.was_name)}
+    if not renaming and not names:             # (an export that changes no name: nothing to look for)
+        return
+
+    def new_path(old):
+        if new_model_rel and model_stem(new_model_rel) == new_stem.lower():
+            return new_model_rel
+        base = old.replace("\\", "/").rsplit("/", 1)
+        return (base[0] + "/" if len(base) == 2 else "") + new_stem + ".mmb"
+
+    refs = set(refs) | ({norm(new_path(r)) for r in refs} if renaming else set())
+
+    def is_ours(v):
+        return bool(v and v[0] == "str" and v[1].lower().endswith(".mmb") and model_stem(v[1]) in stems and norm(v[1]) in refs)
+    touched = False
+
+    def follow(L, model_field, mesh_field, what):
+        """One node's list: its model path on a rename, and the mesh it names."""
+        nonlocal touched
+        D = {k[1]: (j, v) for j, (k, v) in enumerate(L) if k and k[0] == "k"}
+        ours = False
+        for f, (j, v) in list(D.items()):
+            if not is_ours(v):
+                continue
+            if model_field is None or f == model_field:
+                ours = True
+            if renaming:
+                path = new_path(v[1])
+                if norm(path) != norm(v[1]):
+                    L[j] = (("k", f), ("str", path, v[2]))
+                    touched = True
+                    log.append(f"{what}: {f} -> {path}")
+        if not (ours and mesh_field and mesh_field in D):
+            return
+        j, v = D[mesh_field]
+        ch = names.get(v[1]) if (v and v[0] == "str") else None
+        if ch is None:
+            return
+        if ch.removed:
+            log.append(f"NOTE - {what} still names the removed mesh '{ch.was_name}' ({mesh_field}): take it out under More > Advanced editing if it shouldn't")
+        else:
+            L[j] = (("k", mesh_field), ("str", ch.now_name, v[2]))
+            touched = True
+            log.append(f"{what}: {mesh_field} {ch.was_name} -> {ch.now_name}")
+
+    # top level: the collision joins (mesh nodes are done above; other .mmb fields by the rename)
+    for nid in gf.ids():
+        if gf.type(nid).split(":")[-1] == COLL_JOIN:
+            i = gf.doc._index()[nid]
+            follow(gf.doc._nodes_list()[i][1][1], "modelFile", "meshName", f"node {nid} ({COLL_JOIN})")
+    # inside groups and local compounds
+    for where, L in _nested_nodes(gf.doc.root):
+        t = next((v[1] for k, v in L if k == ("k", "type") and v and v[0] == "str"), "")
+        short = t.split(":")[-1] or "node"
+        if t in MESH_TYPES:
+            follow(L, "ModelFile", "MeshName", f"a {short} node inside {where}")
+        elif short == COLL_JOIN:
+            follow(L, "modelFile", "meshName", f"a {short} node inside {where}")
+        elif renaming:
+            follow(L, None, None, f"a {short} node inside {where}")
+    # the graph's own settings (its custom LOD mesh)
+    if renaming:
+        def settle(v, where):
+            nonlocal touched
+            if not (v and v[0] == "S"):
+                return
+            for j, (k, x) in enumerate(v[1]):
+                kn = k[1] if (k and k[0] == "k") else "?"
+                if is_ours(x):
+                    path = new_path(x[1])
+                    if norm(path) != norm(x[1]):
+                        v[1][j] = (k, ("str", path, x[2]))
+                        touched = True
+                        log.append(f"graph setting {where}{kn} -> {path}")
+                elif x and x[0] == "S":
+                    settle(x, f"{where}{kn}.")
+        settle(gf.doc._top("graphTypeSpecific"), "")
+    if touched:
+        gf.dirty = True
+        gf.doc._fgen = gf.doc.__dict__.get("_fgen", 0) + 1
 
 
 # ---- the files that go with a model: its cloth, its dangle physics, its skeleton ---------------------------------
@@ -1791,13 +2060,6 @@ def set_plain_bounds(gf, nid, b):
     return done
 
 
-def restore_mesh_nodes(gf, original, stems, mesh_name):
-    """Puts back the nodes a mesh has in the original graph (the game's), with their constants.
-    -> [new ids] ([] if the original has none for it)."""
-    if original is None:
-        return []
-    back = [i for i in original.nodes_for_model(stems) if _sval(original.node(i).get("MeshName")) == mesh_name]
-    return [n for n in (_copy_nodes_from(gf, original, oid) for oid in back) if n is not None]
 
 
 def add_mesh_node(gf, stems, mesh_name, mesh_bounds, bounds_of=None, template=None, original=None,

@@ -62,8 +62,6 @@ VALUE_TABLES = ((0x1118, 0x1125, 2), (0x1119, 0x1126, 1), (0x111b, 0x1127, 2),
 # duplicate chunks: written as copies of their originals
 DUP_TABLES = {0x1138: 0x1134, 0x113a: 0x1136}
 DUP_SCALES = {0x1137: 0x1133, 0x1139: 0x1135}
-# kept for compatibility with older callers/tests
-SCALE_TABLE_PAIRS = VALUE_TABLES + ((0x1137, 0x1138, 2), (0x1139, 0x113a, 1))
 
 # ---------------- Sim section ----------------
 # Outside the render LOD blocks the stream carries one _CLOTH_SIM description
@@ -131,7 +129,6 @@ T_SIM_PAIRS = 0x1124                   # u16 constraint vertex pairs
 T_SIM_RESTL = 0x110d                   # u8 quantized rest lengths per section
 T_SIM_QUANT = 0x110e                   # 6 x (scale,min,max) float triplets
 T_SIM_GROUPS = 0x110c                  # u32[6] group counts + solver hints
-T_SIM_HINT8 = 0x1111                   # u32[3] 8-wide prefix hints
 
 
 def _pad16(b):

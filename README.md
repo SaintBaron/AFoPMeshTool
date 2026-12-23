@@ -41,7 +41,7 @@ The exported `.mmb` takes the name of the model's collection in Blender. Rename 
   - Its bounds in the mesh header are measured from the written geometry (the 48 bytes after a mesh's name: AABB, centre, and three radii, over all LODs).
   - An object with the custom property `amt_ignore` is left out (reference meshes and the like). An object with no UV map is written with empty UVs.
 - Single-LOD *Export* doesn't add or remove meshes; *Export* does.
-- **A replaced mesh is replaced at every distance.** When a mesh's LOD0 object has a different vertex count from the model's LOD0 (or the file's other LODs still hold another model) and its other LODs aren't in the scene, those LODs are made from the LOD0 object: reduced with Blender's Decimate to 50%, 25% and 12% of its faces (meshes under 250 faces keep the LOD0 geometry). Make `_LOD1`... objects yourself for hand-made ones. The same goes for new meshes and models made from scratch. Otherwise the game keeps showing the old model at those distances.
+- **Export LOD0 only** (export options, on by default). Every mesh of the model is written with one LOD, its LOD0, which the game shows at every distance; the file holds no LOD1 to LOD3, so it is smaller. Cloth meshes keep their LODs. Off: a mesh you changed or added is written with LOD0 to LOD3, the lower ones made from your LOD0 with Blender's Decimate (to the share of triangles the model's own LOD keeps, or half the LOD before; meshes under 250 faces keep the LOD0 geometry), and meshes you didn't touch keep the LODs they have. `<mesh>_LOD1` to `_LOD3` objects you made yourself are written either way.
 - **The scene is the authority.** The model is made from the scene and the export never changes the scene: no objects are replaced, added or copied, and nothing is read back from the file. What is in the model's collection is what the model holds - its meshes (one per material of each object) and its skeleton.
 - **The skeleton is the armature's.** Add a bone to the armature and it is added to the model (after the others, under its parent); delete one and it is removed; move one or give it another parent and it is rewritten. Every mesh's bone slots follow: the index, and for a bone that moved the bind matrix, so the mesh sits at rest where it did. A deleted bone that a mesh is still skinned to hands its slot to the nearest kept bone above it; if that bone already has a slot in the mesh, the deleted bone is kept and the export says so. Blender's bones can't hold everything a model's bones do (no scale, their own roll), so each bone is noted as it was read and only bones that changed since are rewritten - by how they changed. An armature imported with an older version has no such notes: added, deleted and reparented bones are still followed, moved ones aren't until the model is imported again.
 - **Cluster data is rebuilt.** Many game meshes (`lod_info_type` 2) carry, per LOD, a second copy of their geometry cut into GPU clusters of up to 64 vertices and 64 triangles, stored after the ordinary LOD data; the game draws from it, and each cluster vertex carries its own copy of the skin weights. After an export every mesh that was written (and any whose cluster data no longer counts its triangles) gets that data rebuilt from the LOD data now in the file: clusters, re-quantised positions, copied vertex bytes, culling data (static meshes: a sphere and a box, the form the game uses for clusters without a back-face cone; skinned meshes: the bone slot and a sphere 4 times the tight one, the most the game's own were seen to allow), and the LOD records' seven offsets. Each rebuilt section is read back and compared with its LOD before the file is written; untouched meshes keep the game's own sections byte for byte. If the file's sections are out of step, all of them are rebuilt. The format is in `meshlet.py` (from Joss's v0.1.75 branch, checked against 250 sections of the game's files). If a rebuild fails, or a mesh has an empty LOD (the game has no clustered mesh with one), those meshes are written as plain LOD meshes without cluster data instead; there is no setting for this.
@@ -51,7 +51,7 @@ The exported `.mmb` takes the name of the model's collection in Blender. Rename 
 - **No mesh list and no per-mesh tools in the panel.** The scene is the model: what is in the model's collection is what gets exported. Rename an object and its mesh is renamed (any length); delete it and the mesh is taken out of the model; add one and a mesh is added. Weight a mesh to a bone it has no slot for and the slot is added on export. Other LODs are made from LOD0. UVs are scaled in Blender's UV editor. The one skeleton tool left is *Add bones from another .mmb*, for bones the model doesn't have.
 - **Changed objects are written whole** (positions, normals, weights, UVs): *Export Normals / Weights / UVs* are on by default and are only there to switch one off. Objects that are exactly what was read from the model are not written at all; with nothing changed, the export is an exact copy of the file.
 - **No `_MOD` copies.** Every export replaces the file it is for - the model, its `.mcloth`, the loaded graph objects, the `.mreflex` - and the first version it replaces is kept once as `<name>.bak` (a later export never overwrites a `.bak`, so it stays the file you started from). *Overwrite existing file* is gone. A collection renamed in Blender, or another name typed in the export dialog, still writes a new file. Old `_MOD` graph copies are no longer opened in place of the graph they were made from: load them directly if you want them.
-- **One panel.** *AFoP Mesh Tool* in Scene properties holds everything, in sections that open and close: the model, graph objects, materials and textures, mesh and skeleton tools, dangle physics, game config (force LOD0), and the version row.
+- **One panel.** *AFoP Mesh Tool* in Scene properties holds everything, in sections that open and close: the model, model settings (with the mesh and skeleton tools), materials and textures, graph objects, animations, dangle physics, and the version row.
 - **Graph object: load one, press Update.** The section is two buttons: *Load .mgraphobject...* (reads the file, writes nothing; loading another replaces it) and *Update* (writes it; every model export does too). A closed *More* box holds the rest: *Find* (lists the graph objects under the game folder that name the loaded model), shader names, the last change log and editing the graph by hand.
 - **From the upstream tool (refactor-dev v0.1.139)**, working on loose files:
   - *Materials*: **a model is imported with its materials and textures** (*Load materials and textures* in the import dialog, on by default; **Find and load materials** in the panel does it again). The model's graph object is found the way upstream finds it - by name (the model's own name, then names that start alike, then names sharing words), then by what is inside: it has to name this very model and hold textures - among the linked graph, the loose game files (`<top folder>/graph objects/`), and the game itself when *From the game* is set up; a model drawn by several graphs gets each mesh from the graph that has it. Textures that aren't among the loose files are pulled from the game. The same graph object is **loaded in the Graph Objects section** (*Load its graph object* in the import dialog, on by default), ready for Update; when several graphs draw the model the best is loaded and the others are listed switched off. Nothing is written until Update or an export. A graph that draws **another** model is said so under its name, with **Use in place of <model>**: on Update that model's mesh nodes are pointed at the loaded model (a graph that draws several models asks which one; the others are left as they are). **Cloth, physics and skeleton** (a box under the loaded graph): a graph names the model's `.mcloth` on a `prefab:Cloth` node, its `.mreflex` on a `prefab:Reflex` node and its skeleton's model on a `prefab:Skeleton` node. The box lists them, each file editable (a game path) with a button to use the loaded model's own file. On Update, when the model's file name changed or the model takes another's place in the graph, the Cloth and Reflex nodes that named the old model's files (exactly `<model>.mcloth`, `<model>.mreflex` or `<model>_reflex.mreflex`) are pointed at this model's, asset name included - *Cloth follows the model*, *Dangle physics follows the model*, and *Only when the file is there* (on: a node is left alone, with a note, when the model has no such file beside it). A `prefab:AnimSys` node's `.manimsys` belongs to the rig and is never touched. **Build from <graph>** builds from a graph you choose, using upstream's shader profiles. Textures are looked up by their game path in the game folders the graph sits in (blue/, dlc1/...); the game's STF textures are converted to a .dds in an `afop_textures` folder next to the .blend (nothing is written into the game folders). A built material's own game textures are left alone on export; an image you swap in is picked up as before.
@@ -183,6 +183,416 @@ exactly with the half-size mip stored before it. Converted copies go to a new fo
 textures. BC1 textures are marked opaque, as the game treats them: BC1's see-through texels are
 black in colour and only appeared as holes in Blender.
 
+## Fixes from a last scan (0.2.82)
+
+- **Items, undo after Save**: Ctrl+Z after saving no longer offers the saved change for saving
+  again; the list follows the file and the changes that are really left.
+- **Items, a mapping file that is gone**: changes to a mapping file that was moved or deleted no
+  longer stop another item being opened.
+- A mapping file taken away while the panel draws no longer raises an error.
+- One unused function removed. The loop-function lint warnings were read through: none is a fault.
+
+## The Look box starts folded (0.2.81)
+
+In the Graph object section, **Look (shader values per mesh)** is folded by default, and folded
+again each time the section is opened or a graph object is loaded. Once opened by hand it stays
+open while you work.
+
+## Graph object: Save in place of Update; Items: Save and Save as always there (0.2.80)
+
+- **Graph object** has **Save** and **Save as...**, and no Update button. Save does what Update did
+  and more: with a model loaded, each ticked graph object is first brought in step with the model's
+  file (names, bounds, nodes for added and removed meshes, textures), then written with the changes
+  made in the section. With no model loaded, or for a graph object that isn't ticked, it writes the
+  changes made in the section. The panel's texts say Save where they said Update.
+- **Items** shows **Save** and **Save as...** whenever an item is open. Save is for changes;
+  Save as... works with nothing changed too, to put a copy (with _MOD, where you choose) to work on.
+
+## Save as, with _MOD, for graph objects and items alike (0.2.79)
+
+Both sections now load any file of their kind, let it be changed, and save it where you choose:
+
+- **Graph object:** *Load .mgraphobject...* takes any graph object, with or without a model in the
+  scene. Under Update there are **Save** (the graph object's own changes, to the file that is
+  loaded) and **Save as...**.
+- **Items:** *Open item file...* takes any .blueitemtype (or a mapping file). With changes waiting
+  there are **Save** and **Save as...**.
+
+**Save as...** is the same in both. The file browser opens where the file usually is, under its own
+name with **_MOD** at the end. A tickbox there, *_MOD at the end of the name*, takes it off or puts
+it back (it starts as the export's 'Write new files as _MOD' is set). The folder and the name can
+be changed freely. The file that was open is left as it is, and the section goes on working on the
+saved copy.
+
+The game finds these files by their folder and name. Saved under another folder or another name
+(a _MOD at the end aside), the report says which path the game loads.
+
+## Items: choose where the edited file is saved (0.2.78)
+
+With changes waiting, the Items section has **Save** and **Save as...**, and a line under them that
+says which file Save overwrites.
+
+- **Save** writes over the file that is open; the first replaced version is kept as .bak.
+- **Save as...** opens a file browser at the open file's folder and name. The changes go to the
+  file you choose and the open one is left as it was; the section then works on the saved copy.
+
+The game finds this file by its folder and name (blue/gameplay/item/...). Saved under another one,
+the report says which path the game loads, so the copy can be put there in your mod's folder.
+
+## The section is called Items, and follows the loaded graph object (0.2.77)
+
+**Item graph objects** is now **Items (.blueitemtype)**, named like the other sections.
+
+It follows the graph object that is loaded: when a model is imported, or another graph object is
+chosen, loaded or taken out,
+
+- an open item that uses the new graph object too stays open (the other body's graph object of the
+  same item);
+- an open item with changes not saved yet stays open, and says it isn't an item of that graph;
+- otherwise the open item is closed, and the items that use the new graph object are offered
+  (the only one is opened by itself).
+
+## Items are chosen by their name in the game (0.2.76)
+
+- Each item to choose is a button with the name the game shows for it ("Hamarun's Legendary
+  Chestguard") and its file name under it (item_gear_base_torso_dlc2_003). The open item's row
+  shows both too.
+- With no item open, the section starts with **Choose an item to edit its graph objects:**, then
+  the items that use the loaded graph object, the search, and Open item file.
+- The search finds items by words of their name in the game as well as of their file name.
+
+The names are read with the game's graph objects; that read is done again once by itself after this
+update (only the items are new work).
+
+## An open item is never swapped for another list (0.2.75)
+
+A graph object can be in more than one list: the torso base is in a plain male/female list and in
+the layered one the DLC2 chestguard uses. Importing a model opened the first of them by name - the
+plain one, with no layer parts - and did so even over an item that was already open.
+
+- An import now opens an item only when exactly one item uses the model's graph object. With
+  several, none is picked: the section lists the items by name, and the import report says so.
+- An item or list that is open is never replaced by an import.
+- The list of what uses the loaded graph object shows the items themselves (by their names), not
+  the lists' internal names.
+- The open item's row shows how many graph objects it has.
+
+## Item graph objects is a plain list (0.2.74)
+
+An open item now shows only its name and the graph objects it uses, one per row, with a remove
+button on each and **Add graph object...** below. The mapping file, the entry picker and the text
+fields are gone from the view. The small word after each name (male, female, base female, layer
+male...) says which body or layer that graph object is for.
+
+An item has a fixed number of places (one, two or four): Add fills the first free one and says so
+when all are used. Save appears once something changed; the close button on the item's row goes back
+to the search and the list of items that use the loaded graph object.
+
+## Fixes from a scan of the new sections (0.2.73)
+
+- Taking a model out of a graph object could also take a mesh node of another model, if that node
+  named the removed model in one of its own fields and fed nothing. Such a node now stays.
+- Opening another mapping file dropped unsaved item changes without a word. It is now refused until
+  they are saved or discarded.
+- Faster: working out what a model's removal takes (one pass over the graph's connections, where it
+  was one per node); the Item graph objects and Models boxes no longer read files or go through
+  the graph's nodes on every redraw; an export that changes no mesh or file name no longer opens the
+  unticked graph objects or walks the nested graphs; the game's items are read with one look at the
+  file list.
+- Removed: two settings nothing used, and a leftover always-true test in the export.
+
+## Items found from the loaded graph object and by search (0.2.72)
+
+The **Item graph objects** section now finds its entries itself:
+
+- **Shown by:** with a graph object loaded, the section lists the mapping entries that show it,
+  each with the slot it is in and how many items name the entry, and a button to open it.
+- **On import:** with the section switched on, importing a model opens the first entry that shows
+  its graph object (as the Graph object section loads the graph). An entry with unsaved changes
+  is left alone.
+- **Search:** a field in the section finds the game's items (.blueitemtype) by name; the search of
+  the game's files ('From the game') has **Items** as a kind too, with an Open button.
+- A mapping file or item that isn't among your loose files is pulled from the game.
+
+Which entries show which graph objects, and which items name which entry, is read with the game's
+graph objects (the read after the file list is built). A read from an earlier version is done again
+once by itself; only the items are new, so it is quick. Without 'From the game', the mapping files
+among your loose files are used.
+
+Inside: the four places that worked out a file's game folder now share one (dest.game_path,
+dest.game_root), and the section's search, pulling and saving go through the same helpers as the
+game files' search and the graph object's juice.
+
+## Item graph objects: which graph objects an item shows (0.2.71)
+
+A new section, **Item graph objects (.blueitemtype)**, below Graph object. An item doesn't name its
+graph objects itself: it names an entry of a mapping file (blueitem_graphobj_mapping_*.juice), and
+the entry holds them - one graph, or one each for the male and the female body, or a base and a
+layer worn over it for each. That is why an item can show more than one model.
+
+- **Open item or mapping file...** takes a .blueitemtype (its entry is found and picked, its mapping
+  file looked for beside the game's folders) or a mapping file (pick the entry yourself).
+- Each slot shows its graph object. The folder button puts another .mgraphobject in the slot; the
+  **X** takes it out, and the item then shows nothing there.
+- **Save mapping file** writes the changes (the first replaced version is kept as .bak). Until
+  then nothing is written and Ctrl+Z undoes each step.
+
+A change reaches every item that names the same entry. An entry without a layer can't be given one
+here, and a layer can't be dropped as a whole; its two slots can be emptied.
+
+Also: an export now leaves Sculpt and the paint modes first (as it did Edit mode), so what was
+sculpted is on the mesh that is written.
+
+## Add or remove a model in a graph object (0.2.70)
+
+Under **Graph object**, below Update, the **Models in this graph** box lists the model files the
+loaded graph object draws. The loaded model is first and marked: its mesh nodes follow the scene on
+Update and on export, so there is nothing to do for it here.
+
+- **Add model...** picks an .mmb inside the game folder. Each of its meshes gets a mesh node, copied
+  from one the graph already has, so it starts with that node's shader, textures and skeleton.
+- The **X** on another model takes it out: its mesh nodes, the nodes that name it (its skeleton,
+  collision joins) and every node that feeds only those. A node anything else still uses is kept,
+  so the other models lose nothing; a dialog says what will go and what will stay first.
+
+Nothing is written until Update or an export, and Ctrl+Z undoes each step. This box replaces the
+per-node Mesh nodes box of 0.2.66 to 0.2.69; single nodes are still edited under More > Advanced
+editing.
+
+## Renames reach nested nodes and collision joins; cloth meshes keep their names (0.2.68)
+
+From the scan of the game's 22,750 graph objects and the export trials:
+
+- A renamed mesh or model file is now followed in the mesh nodes inside a group or a local compound,
+  in the mesh a SkinnedMeshCollJoin joins its physics shape to, and in the graph's custom LOD mesh
+  setting. A removed mesh that is still named in one of those places is said in a note; the node is
+  left for you to take out.
+- A cloth mesh keeps its name. If its object was renamed in the scene, the export gives the object
+  its name back and warns, where before the cloth mesh was taken for deleted.
+- A new mesh that can't be added (a model whose meshes are all cloth) is now a warning that says the
+  object is in no exported file, not a line in the log.
+
+## A warning for linked graph objects that aren't ticked (0.2.67)
+
+An export updates only the graph objects that are ticked under **Graph object**. When a mesh was
+renamed or removed, or the model has a new mesh, a linked graph that isn't ticked is now out of step
+with the model. The export says so in a warning that names those graphs and what each still draws or
+lacks; tick them and export again if they should follow. A change to a mesh's shape alone gives no
+such warning.
+
+## Game graphs with repeated node ids can be saved (0.2.65)
+
+About 120 of the game's own graph objects (many turrets, AMP suits and the dragon) come with a node
+id used in two of their nested graphs, or with an id counter behind their highest id. The game loads
+them as they are, but the tool treated them as broken and refused to save them, which stopped the
+whole export of their models. What a file came with is now a warning; only a repeated id that an
+edit made stops a save.
+
+## Export options in groups, an option for the .bak, LOD counts per mesh (0.2.64)
+
+- **The export's options are all shown, in groups** (Files, Geometry, Mesh Data, Armature, Cloth, Textures), the way Blender's own exporters lay theirs out. The "More options" fold is gone. Each group can still be folded by its title.
+- **Keep the overwritten file as .bak** (Files group, on by default) is a new option. It applies when Write new files as _MOD is off: on, each file the export replaces is first kept once as `<name>.bak`, as before; off, the files are simply overwritten and nothing is kept (a .bak from an earlier export is left alone). With _MOD on it is greyed out, because nothing is overwritten. A line under the three settings says which of the three will happen.
+- **Each mesh's box in Model settings shows "LODs: n"**, the LODs the mesh has in the model, in place of "LOD0 only" / "4 LODs". The model-wide "This model has n LODs" line is gone.
+- The model box no longer has the "Export: File > Export..." and "The first original is kept as .bak." lines.
+- An object of another kind that happens to carry a mesh's LOD0 name (an empty, say) no longer breaks the Model settings panel.
+
+## Flag bit 16 is no longer offered (0.2.63)
+
+Model settings no longer has a "Flag bit 16" setting. Seven of the game's 98,205 meshes have the bit (in three models, one each in v13, v15 and v17), and scans of the models, the graph objects that draw them, the files that place them and their ray-tracing bakes found nothing that says what it does. The export decides by itself, as before: a mesh keeps the bit as its model has it, and a new mesh is written without it. Earlier entries that mention the setting describe versions before this one.
+
+## Undo, the Scene tab, and sections that open when ticked (0.2.62)
+
+- **Ctrl+Z takes back one action at a time.** Importing a model from the game's files was not an undo step of its own, so one Ctrl+Z took it back together with the import before it. It is now its own step, as are the other buttons that change the scene: loading, unlinking and reloading a graph object, the node buttons (duplicate, remove, disconnect, apply text, shader defaults), opening a dangle physics or juice file, adding bones from another model, dismissing an export preview, clearing the animation filters.
+- **Graph object edits follow undo and redo.** A graph object being edited is held outside the scene, which undo doesn't reach; its edits (the buttons and the values typed into rows) are now numbered in the scene and put back to match after Ctrl+Z or redo. The loaded model also follows: undo an import and the model before it is the loaded one again.
+- **Not undoable:** anything written to disk (an export, Save, Update .mgraphobject Now, the model copy that Add bones from another .mmb writes). Ctrl+Z takes the scene back, not the files.
+- **The first import no longer takes you off the Scene tab.** In a scene with no active object, Blender jumps to the tab last clicked (Object, by default) as soon as there is one. The import now keeps the Properties editor on the Scene tab if it was there.
+- **Ticking a section opens it.** Its arrow still closes it.
+- **Model settings says how many LODs the model has** ("This model has 4 LODs", or a range when its meshes differ), above the boxes.
+- Model settings' fields are filled as part of the import, so they belong to the import's undo step.
+
+## Model settings: a box per mesh (0.2.61)
+
+- **Nothing to select.** Model settings shows a box for every mesh the export will write, each with its own Root bone (and Detail levels when it will have more than one LOD). **Show more settings** adds Ray-tracing LOD and Plain LODs to every box. A box folds away with the arrow by its name.
+- **What has to be completed is marked in red**, on the mesh and as a count at the top: a mesh in a skinned model with no bone weights and no Root bone picked, a Root bone the mesh has no weights on, and Detail levels that can't be used. Everything else has a default and is left alone.
+- **The boxes follow the scene.** A new mesh gets a box marked "new mesh"; a renamed object keeps its mesh's values and shows "renamed from"; a deleted mesh is listed as removed on export; and each box says how the mesh will be written ("LOD0 only" or "4 LODs"), which changes with Export LOD0 only and with LOD objects you make by hand.
+
+## LOD0 only for the whole model, simpler Model settings (0.2.60)
+
+- **Export LOD0 only** replaces Export all LODs. It is on by default, sits in the export options under the format version, and now does what it says for the whole model: every mesh is written with its LOD0 alone. Before, only meshes you had changed lost their other LODs, so exporting an untouched model gave a file the same size as the original with every LOD still in it. Earlier entries below that mention "Export all LODs" describe the old option (on = this one off).
+- **A file exported under a new name gets _MOD too** when "Write new files as _MOD" is on. Before, only files that replaced an existing one did.
+- **Model settings shows one set of fields**, filled from the model file when it is loaded: Root bone and Detail levels, with Ray-tracing LOD, Flag bit 16 and Plain LODs under **More**. The separate read-out (LOD sizes, switch values, flags, format line) is gone. Only a field you change is written on export; the rest is worked out as before. Detail levels is shown only for a mesh that will be written with more than one LOD.
+- **A section that is switched off no longer has its title greyed**: it looked as if it couldn't be ticked.
+- A second export of an untouched scene leaves the file byte for byte as the first one wrote it, as before.
+
+## Unused code removed (0.2.59)
+
+Operators that no longer had a button anywhere are gone: Rename Mesh, Remove Mesh, Revert Mesh, Scale UVs, Add Mesh Bone, Remap Mesh Bone, Add Bones From Vertex Groups, the separate banshee pattern Remove (the dropdown does it), and the graph object's Add Mesh Node, Remove Mesh Nodes and Textures operators (the export does all three). With them went the helpers only they used, five panel settings nothing read, and a handful of unused functions and constants. Meshes are renamed and removed by renaming or deleting their objects; older entries below that mention these tools describe versions before this one.
+
+## Exports with and without a graph object (0.2.58)
+
+- **Graph object switched on but none loaded said nothing.** A new mesh was written into the model with no word that the game wouldn't draw it. It now warns the same way as with the section off, and says to load the model's graph object.
+- **With the section off, two more things are now said:** a mesh that grew or moved (the graph object still holds its old size, so the game can hide it too early), and a mesh taken out of the model (a graph object that draws it still has its nodes). Each warning ends with what to do.
+- **A graph object loaded for a tweak no longer warns about meshes it never drew.** Many game models have meshes their graph object leaves to another one; that came up as an INCOMPLETE warning on every export. It is now a plain note, and the warning is kept for meshes this export added or renamed.
+- **Exports written as _MOD now say so in the report**, with the file names, and that the game loads a file under its original name.
+
+## Fixes and clean-up from a last scan (0.2.57)
+
+- **A LOD object made by hand for a mesh you hadn't otherwise touched was ignored.** The mesh counted as unchanged, so it was skipped, and nothing said so. Adding `<mesh>_LOD1`, `_LOD2` or `_LOD3` now gets the mesh written, with LOD0 to LOD3.
+- **Ray-tracing LOD on a skinned mesh was reported twice** when set to 2 or 3 (written, then corrected to 1). It is held to 1 where it is written, and said once.
+- **Ray-tracing LOD is not written for a mesh with one LOD**, matching the greyed-out setting: there is no LOD further on for it to point at.
+- **LODs past LOD3 are no longer made only to be taken out again** for a mesh that is written with four.
+- **Removed:** the old Generate LODs operator. It had no button left, only worked on LODs the file already had, and the export now makes LODs itself. Four tables in the version rules that nothing read any more are gone too.
+
+## LOD0 to LOD3, and greyed-out settings (0.2.56)
+
+**A mesh written with LODs has LOD0 to LOD3.** Four is the game's standard: 16,251 of v17's 19,827 rigid multi-LOD meshes and nearly every skinned one. So with **Export all LODs** on, a mesh you changed, replaced or added always comes out with four:
+
+- **Fewer in the file** (one, after a one-LOD export; or a model's own two or three): the missing LODs are added. Each is made from your LOD0 with Decimate, half the triangles of the LOD before it where the model doesn't say; a LOD that doesn't come out smaller (thin or scattered geometry) repeats the one before.
+- **More in the file** (a few old meshes have five to seven): LOD4 and up are taken out.
+- **LODs made by hand** count without the option: put `<mesh>_LOD1`, `_LOD2` or `_LOD3` objects in the scene and the mesh is written with four, yours used as they are and the rest made. `_LOD4` and higher are not written, and the export says so.
+
+This also lifts the limit 0.2.52 described: a mesh that was written with one LOD gets its LODs back by switching Export all LODs on.
+
+New LODs are placed as the game places them. A mesh's LODs before its last sit inside the header when they come to 64 KB or less, and after it otherwise; that rule puts 85 of 87 game models' LODs back exactly where the game has them. Cluster data and switch values are made for the new LODs. Cloth meshes keep the LODs they have, and meshes you didn't touch are left alone.
+
+**Greyed out where it can't be used**, instead of hidden or left live:
+
+- **Model settings:** Root bone on a mesh that isn't skinned; Detail levels and Ray-tracing LOD on a mesh that will be written with one LOD; Plain LODs on a mesh with no cluster data, and on cloth; the normals tools with no mesh selected; Add bones on a model without a skeleton.
+- **Export dialog:** Export weights on a model with no skeleton; Pose as rest pose without bones; the cloth options without a cloth mesh; the texture options with Graph objects off.
+
+## Fewer warnings: put right where there is one answer, a next step where there isn't (0.2.55)
+
+0.2.54 warned about everything an exported model had that the game's models of its version don't. Most of that is now handled for you, and what is left says what to do.
+
+**Now put right by the export** (each with a line saying so), on top of gap fill and root bones:
+
+- **A LOD info type the version doesn't have** (v13's type 1): the mesh is written with plain LODs.
+- **Flag bits the version doesn't have:** cleared.
+- **A ray-tracing LOD offset over 1 on a skinned mesh:** written as 1. Model settings says so when you pick 2 or 3 for one.
+- **A file ID of 0:** given an ID made from the file's contents.
+
+**No longer reported**
+
+- **LOD counts that another version has.** Every version shares the same seven-level LOD map, so a rigid mesh with 7 LODs (as v11, v14 and v16 have) isn't called wrong in v17. Only more than 7 LODs (5 on a skinned mesh) is.
+- **Skin weight counts.** The vertex layout decides them and it comes from the model.
+
+**Still reported, each with what to do**
+
+- **No root bone could be worked out** (the mesh has no weights): paint weights or pick its Root bone in Model settings.
+- **A cloth render mesh with one LOD:** import the game's model, or your `.bak`, so the mesh has its LODs.
+- **A cloth simulation mesh with more than one LOD:** delete its `_LOD1` and higher objects.
+- **More UV or colour sets than the version holds:** start from a game model whose mesh has the sets you need.
+- **One LOD not laid out as the game lays one out:** move a vertex of it a hair and export again, so it is written afresh.
+- **LOD data placed as no game model has it** (a file from another tool or an old version): import the game's copy and make your changes there.
+
+## Exports held against what each version ships (0.2.54)
+
+A scan of every model in the game (75,303 models, 98,205 meshes) catalogued what each .mmb version, v11 to v17, actually holds. The export now uses it: once a model is written, it is compared with the game's own models of that version.
+
+**Put right automatically**
+
+- **Gaps in the LOD data are filled `FA 7F`.** v13, v14, v15 and v17 models have nothing else; `FF` and `00` fill only exists in v11, v12 and v16 development files. A model that came from one of those and is written as v17 used to keep the old fill.
+- **Every skinned mesh gets a root bone.** In v15 and v17 every skinned mesh names one; "none" only exists on 64 v16 meshes and 2 v13 ones. A mesh that had none is given the bone with the most weight.
+
+**Reported as a warning** ("Not as the game's models"), because there is no single right answer:
+
+- a LOD info type the version doesn't have (clusters need v16 or v17; type 1 exists on 8 v13 meshes only)
+- flag bits the version doesn't have (the cloth flags need v16 or v17)
+- more LODs than any mesh of the version has (skinned: 4; rigid: 5 in v17)
+- more than 3 UV sets or 4 colour sets; a skin weight count the version doesn't use
+- a cloth render mesh with one LOD, or a cloth simulation mesh with more than one
+- a ray-tracing LOD offset over 1 on a skinned mesh
+- LOD data placed otherwise than the game places it (a mesh's last LOD inside the header; one LOD always inside it, its offsets counted from 0)
+- a file ID of 0
+
+The game's own models pass all of it and come out byte for byte (150 checked, every version). The scan also confirmed the one-LOD layout this tool writes on all 63,811 one-LOD meshes in the game: data in the header, offsets from 0, map `000000f0`.
+
+One thing it showed that is worth knowing: a skinned mesh with cluster data and one LOD is rare (23 meshes in v16, 1 in v17), though the game does ship it. If such a mesh gives trouble in game, tick **Plain LODs** for it in Model settings.
+
+## Fixes from walking through whole exports (0.2.53)
+
+Found by exporting models the way they are used: every model version, skinned and not, a mesh replaced outright, two materials, a mesh past 65,535 vertices, a cloth model, a model from scratch, new names, the `.bak`, the `.blend` saved and reopened.
+
+- **v11 models kept the old model's LODs.** A changed mesh of a v11 model was meant to be written with one LOD, but the step that removes the others only knew v12 and later, so nothing was removed and nothing was made: the game's old LODs stayed and would have shown from a distance. One LOD is now written for v11 too.
+- **v11 models with Export all LODs on had the wrong totals** (vertices, indices, data size) in their header once written as the latest version. The totals are now kept for v11 as for every other version.
+- **Ray-tracing LOD (Model settings) wasn't written for a model older than v17**, because the value was applied before the model became v17. It is now applied afterwards.
+- **"Export unchanged meshes too" could strip LODs from meshes you never touched.** With it on, a game mesh whose own LODs differ from its LOD0 (a door that loses its fittings with distance) was taken for one whose LODs were left over from an older model, and was given one LOD, or had its LODs made again. An object that is exactly what the file holds now keeps its file's LODs, unless the check against the original says they really are left over.
+- **A one-LOD mesh's gaps are filled as the rest of its file fills them**: `FF` in the game's development files, `FA 7F` otherwise.
+
+Checked: 16 journeys with a new user's defaults (file left untouched by a second export, reopened `.blend`, deleted, added and emptied meshes, hand-made LODs kept); every version v11 to v17, skinned and not, with one LOD and with all LODs; the one-LOD writer on 111 game models, where the byte coverage tool finds nothing new that is wrong; the regression suite.
+
+## Fixes from checking 0.2.51 (0.2.52)
+
+- **A mesh changed and renamed in the same export** is found by its place in the model, so it still gets one LOD and the values set for it in Model settings.
+- **LODs the export makes are always reduced.** With Export all LODs off, the LODs made for cloth meshes, and for a mesh that has some of its LODs in the scene, came out as full copies of LOD0. Only a new mesh's LODs that are about to be removed again are left unreduced.
+- **Export all LODs on a mesh that has one LOD** now says so: the option fills the LODs the loaded model has, and a mesh written with one LOD has no others to fill. To get them back, import a model whose mesh has them (the game's, or your `.bak`).
+- **If the other LODs can't be removed**, the warning says what that means (the old model shows from a distance) and what to do (switch on Export all LODs and export again).
+- **Model settings:** warns when the root bone you picked has no weights on the mesh; the ray-tracing setting is shown for v17 models only, and Plain LODs only for a mesh that has cluster data; the panel's lines are short enough not to be cut off.
+
+Checked with the scene's sections all off, on a cloth model (the changed cloth mesh keeps its LODs, the `.mcloth` still reads), a model made from scratch (one LOD, or four with the option on), and a model with its graph object linked.
+
+## One LOD by default, Model settings, a simpler panel (0.2.51)
+
+**Exports write one LOD unless you ask for more.** A mesh you changed, replaced or added is now written with a single LOD: your LOD0. The game shows it at every distance, so nothing has to be done to stop the old model appearing from far away. The file is laid out the way the game's own one-LOD meshes are: the LOD's data inside the header, its stream offsets counted from 0, LOD map `00 00 00 F0`, the switch-value flag clear, bounds measured from that LOD alone. Checked on 43 game models with the byte coverage tool: nothing reads as wrong. Not yet tried in game.
+
+- **Export all LODs** (Model settings, off by default) keeps the model's LODs. Each one not in the scene is made from your LOD0 with Decimate, to the share of triangles the model's own LOD keeps; 50%, 25% and 12% where the model doesn't say. With it on, a mesh that was only tweaked gets its other LODs made again too, where before they stayed the game's.
+- LOD objects you made yourself are written as they are, whichever way the option is set. Meshes you didn't touch keep their LODs, and cloth meshes always keep theirs (the `.mcloth` has rows for each LOD).
+
+**Model settings** is a new section under the model. For the selected mesh it shows what the model file holds: its LODs and their sizes, plain or in clusters, the root bone, the most bone influences, which LOD each of the game's seven detail levels uses, the LOD switch values, the ray-tracing LOD offset (v17) and the flag byte. Under that are the values an export can be told to write instead of working them out. They are kept on the mesh's LOD0 object, and left empty an export does what it did before:
+
+- **Root bone:** a bone of the mesh. Empty: the bone with the most weight.
+- **Detail levels:** seven digits, the LOD of each detail level (`0123333`).
+- **Ray-tracing LOD:** 0 to 3, for v17 models.
+- **Flag bit 16:** on or off. Seven of the game's meshes have it and nothing in the game's files says what it does; it is here so it can be tried in game.
+- **Plain LODs:** the mesh is written without cluster data.
+
+**The panel**
+
+- The order is now: the model, Model settings, Materials and textures, Graph object, Animations, Dangle physics.
+- **Mesh and skeleton tools** are inside Model settings.
+- **Game config (force LOD0) is gone**, with its two data files. It changed a file the whole game shares; a one-LOD mesh does the same for one model only.
+- The model box no longer has Import and Export buttons: both are in File > Import / Export > AFoP Model (.mmb). From the game is still there.
+- Model settings and Materials and textures have no tickbox. Graph objects, Animations and Dangle physics do, and **all three now start switched off, once, for everyone**, including people who had them on. Tick the ones you use and they stay on. With Graph objects off an export writes the .mmb only.
+
+## Exports no longer stopped by "no bone weights" (0.2.50)
+
+An export could stop with "has vertices with no bone weights" when it didn't need to:
+
+- A vertex in a vertex group that isn't a bone (a mask or a selection group) and in no bone's group
+  counted as weighted, so it was never given a bone - and then the writer found it had none.
+- A vertex with no weight at all was given the skeleton's first bone. Gear and weapons usually have
+  no slot for that bone, so the weight wasn't written and the export stopped.
+
+Such vertices now go to a bone the mesh has a slot for: the object's parent bone, else the bone that
+carries most of the object's weight. The check before export names that bone.
+
+## UV density and influence count as the game computes them (0.2.49)
+
+Two header values an export recomputes now follow the game's own rules, found by testing candidates against all 75,303 game models:
+
+- **UV density** (world units per UV unit, one per UV set). For each triangle of the first LOD the game takes the largest of its three edges' world length divided by UV length, leaves out any triangle with a UV edge of 0.001 or less, and takes the area-weighted RMS. This matches the game's value within 0.1% on 76% of UV sets and within 1% on 98%; the measure used before reached 22% and 58%.
+- **Most influences per vertex.** A lane counts when it has a weight or still names a bone, not only when it has a weight.
+
+## Root bone and LOD map are only touched when they have to be (0.2.48)
+
+The same review run over the whole game (75,303 models) showed that the two rules 0.2.47 wrote on every export have exceptions in the game's own files:
+
+- **LOD map.** 627 meshes point their seven levels somewhere other than each level's own LOD, and some keep an older form of the last half-byte. An export now keeps a mesh's own levels while they still fit its LODs, keeps the older form where a mesh has it, and otherwise writes the number of LODs with a switch value as before.
+- **Root bone.** 17 skinned meshes hold a root bone that isn't the most-weighted slot. An export now leaves a root bone alone while it is still a slot that carries weight, and only replaces it when it names no slot or one without weight: a mesh skinned afresh or moved onto another model's file.
+
+## Root bone and LOD map follow the game's rules on export (0.2.47)
+
+A byte-by-byte review of the model format (129 game models, every byte classified and the computed ones recomputed) found two header fields the export left as they were:
+
+- **Root bone.** A skinned mesh's root bone is the bone slot that carries the most weight over its first LOD. It is a slot of the mesh, not a bone of the skeleton. An export now sets it from the mesh's weights, so a mesh re-weighted or swapped onto another model's file no longer keeps the old one. A mesh whose file says "none" keeps that. Writing a v11 or v12 model as a newer version works the root bone out instead of writing 0.
+- **LOD map.** The last half-byte of the four bytes before the LOD records is the number of LODs that have a switch value (15 for none). It is written to match the switch values of each exported mesh.
+
+A game model exported without changes is still byte for byte the same.
+
+## Each armature animates with its own model's skeleton (0.2.46)
+
+With two models in a scene that share their bone names but not their proportions (the male and female bodies), an animation put on the one imported first was posed with the skeleton of the one loaded last, so its bones sat at the other body's lengths. An armature's own model file (kept on it since 0.2.45) now comes first. The loaded model is still used when it has more of the armature's bones: the same model exported since with bones added.
+
 ## Animations go on a model's armature whatever model is loaded (0.2.45)
 
 Importing an animation read the armature's skeleton from the model loaded in the add-on, so it failed ("the armature 'wl_banshee_01' isn't the model loaded in the add-on") when another model had been imported since, or the scene had been saved and opened again. An armature now keeps the model file it was built from and its skeleton is read from there. An armature made by an earlier version has no file kept: its model is found by the armature's name in the game folder, or pulled from the game.
@@ -209,7 +619,7 @@ The player's body and arms shaders (`px_character_skin_player`, `_skin_player_ar
 
 ## New files as _MOD by default; a file ID of its own unless the game's copy shows otherwise (0.2.40)
 
-**New files are written as `_MOD` by default.** The export's **Write new files as _MOD** option (More options) is now on unless you switch it off. Every file an export would replace - the model, its graph objects, cloth, reflex and so on - is written as `<name>_MOD` next to the original, which keeps its name and bytes, and no `.bak` is made. Names inside graph objects aren't changed. Switch it off to have the new files take the original names, with each original kept once as `.bak`. A `<name>_MOD` model is still matched with the game's `<name>`.
+**New files are written as `_MOD` by default.** The export's **Write new files as _MOD** option is now on unless you switch it off. Every file an export would replace - the model, its graph objects, cloth, reflex and so on - is written as `<name>_MOD` next to the original, which keeps its name and bytes, and no `.bak` is made. Names inside graph objects aren't changed. Switch it off to have the new files take the original names, with each original kept once as `.bak`. A `<name>_MOD` model is still matched with the game's `<name>`.
 
 **Preview files only is gone from the export dialog.** With new files written as `_MOD`, an export doesn't touch the originals, and it lists the files it wrote. The pre-export Check still runs the export that way, putting every file back afterwards.
 
@@ -769,9 +1179,6 @@ only with seams, a modifier or a parent move could be skipped.
   stops that mesh importing. The mesh comes in beside it (suffixed), the tool remembers its real
   name, and the export never writes the namesake.
 - The model's armature is an armature with the model's bones, never just any object of that name.
-
-**Remove Mesh and Revert Mesh** take a mesh's objects out of the current scene and put them back.
-Nothing is deleted any more, an object shared with another scene stays there, and both can be undone.
 
 **Graph objects:**
 - A model of the same name in another folder is another model. A rename or move points only this

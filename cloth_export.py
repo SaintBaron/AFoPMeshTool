@@ -225,7 +225,7 @@ def _export_mcloth_for_asset(out_mmb_path, operator=None):
                 continue
             # Renumbered fallback (non-slot exports).
             # Generated LODs carry LOD0-based mmb_vertex_order values, so their rows must be pulled
-            # from LOD0's block (see GenerateLODs).
+            # from LOD0's block (as the export makes LODs from LOD0).
             src_li = obj.get('mmb_lod_source', li)
             src_block = mesh.name if src_li == 0 else f"{mesh.name}_LOD{src_li}"
             if src_block not in blocks:

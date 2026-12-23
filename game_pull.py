@@ -530,7 +530,7 @@ def index_path():
 # every graph object of the game is read once, in the background, and the models each one names are
 # kept in a small file of their own - beside the file list, never inside it, so pulling files goes
 # on while it is read. It belongs to one file list: a new list (the game updated) means reading again.
-LINKS_VERSION = 4                              # (3: animations' skeletons too; 4: and their frame counts)
+LINKS_VERSION = 6                              # (3: animations' skeletons too; 4: and their frame counts; 5: and the items; 6: with their names)
 _MMB_REF = re.compile(rb"[A-Za-z0-9_\-\[\]\(\) ./\\]{1,240}?\.mmb(?![A-Za-z0-9_])", re.I)
 _COMPOUND_REF = re.compile(rb"[A-Za-z0-9_\-\[\]\(\) ./\\]{1,240}?\.mcompoundnode(?![A-Za-z0-9_])", re.I)
 SOURCE_EXTS = (".mgraphobject", ".mcompoundnode")   # (what can dress a model: graph objects and compound nodes)
@@ -725,7 +725,7 @@ def build_links(progress=None, cancel=None, workers=None, publish_ok=None):
             oc = sqlite3.connect(old_path, timeout=5)
             try:
                 if (oc.execute("SELECT 1 FROM sqlite_master WHERE name = 'seen'").fetchone()
-                        and dict(oc.execute("SELECT key, value FROM meta").fetchall()).get("version") in ("2", "3", str(LINKS_VERSION))):
+                        and dict(oc.execute("SELECT key, value FROM meta").fetchall()).get("version") in ("2", "3", "4", "5", str(LINKS_VERSION))):
                     # (a version 2 or 3 read has the same graph rows: its graphs are reused; its
                     # animations are read again when it has no frame counts for them)
                     old = dict(oc.execute("SELECT name, sig FROM seen WHERE ok = 1"))
@@ -867,13 +867,15 @@ def build_links(progress=None, cancel=None, workers=None, publish_ok=None):
         # the banshee patterns (small text files): kept here so an import never has to read them
         progress("Reading the banshee patterns", 0.985)
         store_patterns(out, cancel)
+        progress("Reading the items and their graph objects", 0.988)
+        n_items = store_items(out, cancel)
         progress("Saving what was found", 0.99)
         out.execute("CREATE INDEX links_stem ON links (stem)")
         out.execute("CREATE INDEX uses_compound ON uses (compound)")
         n_anims = out.execute("SELECT COUNT(*) FROM anims").fetchone()[0]
         out.executemany("INSERT INTO meta VALUES (?, ?)", [("version", str(LINKS_VERSION)), ("stamp", stamp),
                                                            ("graphs", str(total - n_anim_rows - unread)), ("unread", str(unread)),
-                                                           ("anims", str(n_anims))])
+                                                           ("anims", str(n_anims)), ("items", str(n_items))])
         out.commit()
         out.close()
         if cancel and cancel():
@@ -1014,6 +1016,22 @@ def stop_job(job, wait=0.0):
         proc.kill()
 
 
+def hits_with_ext(ext):
+    """Every game file of this kind as find() gives one: [(name, pack, dds_index, slices)], from one
+    query (reading thousands of small files doesn't open the list once per file)."""
+    if not os.path.isfile(index_path()):
+        return []
+    con = _db()
+    try:
+        if not con.execute("SELECT 1 FROM sqlite_master WHERE name = 'names'").fetchone():
+            _write_names(con)
+        rows = con.execute("SELECT e.name, e.pack, e.dds_index, e.slices FROM names n JOIN files f ON f.low = n.low "
+                           "JOIN entries e ON e.low = f.low AND e.pack = f.pack WHERE n.ext = ?", (ext.lower(),)).fetchall()
+    finally:
+        con.close()
+    return [(r[0], r[1], r[2], json.loads(r[3])) for r in rows]
+
+
 def names_with_ext(ext):
     """Every game path of this kind (e.g. '.mbansheepatterndata'), as the list has it."""
     if not os.path.isfile(index_path()):
@@ -1119,6 +1137,110 @@ def store_patterns(out, cancel=None):
     except Exception as e:                     # noqa: BLE001
         print("[AFoPMT] banshee patterns not kept with the graph links: %s" % e)
     return n
+
+
+def store_items(out, cancel=None):
+    """(part of reading the graph objects) Which graph objects the game's items show: every mapping
+    file's entries (a graph object in each slot) and the entry each item names. Small files, read
+    whole each time. -> how many items name an entry."""
+    from . import item_map as IM
+    out.execute("CREATE TABLE IF NOT EXISTS item_slots (graph TEXT, entry TEXT, slot TEXT, map TEXT)")
+    out.execute("CREATE TABLE IF NOT EXISTS items (item TEXT PRIMARY KEY, entry TEXT, title TEXT)")
+    n = 0
+    try:
+        for mname in names_with_ext(".juice"):
+            if IM.MAP_WORD not in mname.lower():
+                continue
+            if cancel and cancel():
+                return n
+            try:
+                rows = IM.graphs_of(read_hit(find(mname)) or b"")
+            except Exception:                  # noqa: BLE001 (one unreadable file doesn't stop the rest)
+                continue
+            out.executemany("INSERT INTO item_slots VALUES (?, ?, ?, ?)", [(norm(g), e, lab, mname) for g, e, lab in rows])
+        found = []
+        for k, hit in enumerate(hits_with_ext(IM.ITEM_EXT)):
+            if k % 64 == 0 and cancel and cancel():
+                return n
+            try:
+                data = read_hit(hit) or b""
+                entry = IM.item_entry(data)
+            except Exception:                  # noqa: BLE001
+                entry = ""
+            if entry:
+                found.append((hit[0], entry, IM.item_title(data)))
+        out.executemany("INSERT OR REPLACE INTO items VALUES (?, ?, ?)", found)
+        n = len(found)
+        out.execute("CREATE INDEX IF NOT EXISTS item_slots_graph ON item_slots (graph)")
+        out.execute("CREATE INDEX IF NOT EXISTS items_entry ON items (entry)")
+    except Exception as e:                     # noqa: BLE001
+        print("[AFoPMT] items not kept with the graph links: %s" % e)
+    return n
+
+
+def _links_rows(sql, args=()):
+    """Whole rows from the graph links file; None when it isn't there or has no such table."""
+    if not os.path.isfile(links_path()):
+        return None
+    try:
+        con = sqlite3.connect(links_path(), timeout=5)
+        try:
+            return con.execute(sql, args).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+
+def entries_showing(graph):
+    """The mapping entries that show this graph object (its game path): [(entry, slot, mapping file)],
+    as read by build_links; None when the items haven't been read."""
+    rows = _links_rows("SELECT entry, slot, map FROM item_slots WHERE graph = ? ORDER BY entry, slot", (norm(graph),))
+    return None if rows is None else [tuple(r) for r in rows]
+
+
+def entry_map(entry):
+    """The mapping file that holds this entry (its game path), or None."""
+    rows = _links_rows("SELECT map FROM item_slots WHERE entry = ? LIMIT 1", (entry,))
+    return rows[0][0] if rows else None
+
+
+def items_using(entries):
+    """The items that name any of these mapping entries: [(item's game path, entry, the name the game
+    shows for it)], by that name."""
+    entries = list(dict.fromkeys(entries))
+    if not entries:
+        return []
+    rows = _links_rows("SELECT item, entry, title FROM items WHERE entry IN (%s)" % ",".join("?" * len(entries)), entries)
+    return sorted((tuple(r) for r in rows or []), key=lambda r: ((r[2] or "~").lower(), r[0].rsplit("/", 1)[-1].lower()))
+
+
+def item_titles(items):
+    """{item's game path: the name the game shows for it} for the items that have one."""
+    items = list(dict.fromkeys(items))
+    if not items:
+        return {}
+    rows = _links_rows("SELECT item, title FROM items WHERE item IN (%s)" % ",".join("?" * len(items)), items)
+    return {r[0]: r[1] for r in rows or [] if r[1]}
+
+
+def items_titled(text, limit=30):
+    """Game paths of the items whose shown name has every word of `text` (shortest name first)."""
+    words = [w for w in str(text).lower().split() if w]
+    if not words:
+        return []
+    sql = "SELECT item FROM items WHERE " + " AND ".join("lower(title) LIKE ? ESCAPE '!'" for _ in words) + " ORDER BY length(title), title LIMIT ?"
+    like = ["%" + w.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%" for w in words]
+    return [r[0] for r in _links_rows(sql, like + [int(limit)]) or []]
+
+
+def item_counts(entries):
+    """{entry: how many items name it}, for several entries in one look."""
+    entries = list(dict.fromkeys(entries))
+    if not entries:
+        return {}
+    rows = _links_rows("SELECT entry, COUNT(*) FROM items WHERE entry IN (%s) GROUP BY entry" % ",".join("?" * len(entries)), entries)
+    return dict(rows or [])
 
 
 def pattern_texts():
@@ -1721,9 +1843,8 @@ def out_root_for(near=None):
     """The folder of loose game files to pull into: the one `near` (a file in it) sits in, else
     the one in the settings."""
     if near:
-        d = os.path.dirname(os.path.abspath(near))
-        while d and d != os.path.dirname(d):
-            if os.path.basename(d).lower() in ("blue", "snowdrop", "dlc1", "dlc2", "dlc3", "rogue"):
-                return os.path.dirname(d)
-            d = os.path.dirname(d)
+        from . import dest as DEST
+        root = DEST.game_root(os.path.dirname(os.path.abspath(near)))
+        if root:
+            return root
     return SETTINGS.get("out") or ""

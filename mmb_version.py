@@ -5,13 +5,20 @@ header, so a model can be written in any of them. Only the header differs betwee
 data (vertices, second stream, indices, cluster sections) is the same bytes in all of them and is kept
 as it is, moved by however much the header grew or shrank.
 
-What each version's header holds (amt_mmb_format_scan / amt_mmb_fields_scan, Dec 2026):
+What each version's header holds (amt_mmb_format_scan / amt_mmb_fields_scan / amt_mmb_coverage, Dec 2026):
 
   file          v15+: a word after the header size (ties the model to its baked ray-tracing data)
-  mesh          v11: a byte, then a 2-byte element count; v12+: a 1-byte count and a 0 byte
-                root bone: none in v11/v12; 1 byte in v13/v14; 2 bytes in v15+ (skinned meshes only)
+  mesh          flag byte: 1 and 2 the cloth flags (v16+), 4 = a LOD after the first has a switch
+                value. v11 keeps it one byte later (after a 0 byte), then a 2-byte element count;
+                v12+: the flag byte, a 1-byte count and a 0 byte
+                root bone: none in v11/v12; 1 byte in v13/v14; 2 bytes in v15+ (skinned meshes only):
+                the bone SLOT with the most weight over the first LOD, or all ones for none
+                LOD map (4 bytes): which LOD each of 7 levels uses, then (v12+) how many LODs have a
+                switch value, 15 for none
                 LOD info byte: v13 skinned meshes, v14+ always; cluster records (type 2) v16+ only
-                LOD record: v11 has a word after the vertex count, and 8 bytes after the records
+                LOD record: v11 has a word after the vertex count (its first vertex: the vertex
+                offset in vertices), and 8 bytes after the records (the first UV set's texel
+                density, then the most bone influences per vertex)
                 UV words: v11: each set's divisor; v12+: each set's texel density
                 colour values (one per colour set): v16+ only; divisor table: v12+
                 the word after the totals: v17 only

@@ -3,29 +3,27 @@
 A section switched off is folded away to its title row, and the work it does by itself stops:
   graph    - the model's graph object is linked on import and updated by an export. Off: an export
              writes the .mmb only, and says which meshes and textures the game then won't show.
+  items    - Items: the graph objects an item uses, to add one or take one out.
   anim     - the Animations section lists the skeleton's animations when it is opened.
   physics  - Dangle physics (.mreflex).
-  tools    - Mesh and skeleton tools.
-  config   - Game config (force LOD0).
-Their own buttons and File menu entries still work when they are called.
+Their own buttons and File menu entries still work when they are called. Model settings and
+Materials and textures are always there: they have no tickbox.
 
 The choice is kept in the tool's settings file, so it holds for every scene and after Blender is
-restarted. A first install starts with the simple set (graph objects on, the rest off); someone who
-used the tool before (the settings file is already there) starts with everything on, as before."""
-import os
-
-NAMES = ("graph", "anim", "physics", "tools", "config")
-OFF_WHEN_NEW = ("anim", "physics", "tools", "config")
+restarted. Every section starts switched off. From 0.2.51 that goes for someone who used the tool
+before as well, once (REV below): what they tick after that is kept."""
+NAMES = ("graph", "items", "anim", "physics")
+REV = 2                                        # (the settings file's choices are from this layout of sections)
 
 LABELS = {
     "graph": ("Graph objects",
               "On: the model's graph object is linked when it is imported and updated by each export. "
               "Off: an export writes the .mmb only and never changes a graph object (it says which new "
               "meshes and textures the game then won't show)"),
+    "items": ("Items", "Show the Items section: the graph objects an item (.blueitemtype) uses, to add one or take one out. "
+                       "On: the items that use the loaded graph object are found when a model is imported"),
     "anim": ("Animations", "Show the Animations section: the skeleton's animations, listed when it is opened"),
     "physics": ("Dangle physics", "Show the Dangle physics section (.mreflex, experimental)"),
-    "tools": ("Mesh and skeleton tools", "Show the Mesh and skeleton tools section"),
-    "config": ("Game config", "Show the Game config section (force LOD0)"),
 }
 
 _state = {}                                    # (read once from the settings file)
@@ -41,17 +39,16 @@ def _load():
         return _state
     GU = _gu()
     try:
-        existed = os.path.isfile(GU._memory_file())
         mem = GU._memory()
     except Exception:                          # noqa: BLE001
-        existed, mem = True, {}
+        mem = {}
     got = mem.get("features") if isinstance(mem, dict) else None
-    if isinstance(got, dict):
+    if isinstance(got, dict) and mem.get("features_rev") == REV:
         for n in NAMES:
-            _state[n] = bool(got.get(n, True))
-    else:
+            _state[n] = bool(got.get(n, False))
+    else:                                      # (a first install, or choices from before 0.2.51: all off)
         for n in NAMES:
-            _state[n] = existed or n not in OFF_WHEN_NEW
+            _state[n] = False
         _save()
     return _state
 
@@ -61,7 +58,8 @@ def _save():
     try:
         mem = GU._memory()
         mem = dict(mem) if isinstance(mem, dict) else {}
-        mem["features"] = {n: bool(_state.get(n, True)) for n in NAMES}
+        mem["features"] = {n: bool(_state.get(n, False)) for n in NAMES}
+        mem["features_rev"] = REV
         GU.write_memory(mem)
         try:
             GU._memory_cache.clear()
@@ -74,9 +72,9 @@ def _save():
 def on(name):
     """Is this optional part switched on?"""
     try:
-        return bool(_load().get(name, True))
+        return bool(_load().get(name, False))
     except Exception:                          # noqa: BLE001
-        return True
+        return False
 
 
 def set_on(name, value):
@@ -98,15 +96,19 @@ def _prop(name):
 
     def set_(self, value):
         set_on(name, value)
-        if name == "anim" and value:           # (switched on with the section already open: list them)
-            try:
-                import bpy as _b
-                sw = _b.context.scene.SWOMT
-                if getattr(sw, "sec_anim", False):
-                    from . import anim_io
-                    anim_io.find_when_opened(_b.context)
-            except Exception:                  # noqa: BLE001
-                pass
+        if not value:
+            return
+        try:                                   # (ticked: the section opens - its arrow still closes it)
+            import bpy as _b
+            sw = _b.context.scene.SWOMT
+            was_open = bool(getattr(sw, "sec_" + name, False))
+            if not was_open:
+                setattr(sw, "sec_" + name, True)
+            if name == "anim" and was_open:    # (already open: opening it didn't list them)
+                from . import anim_io
+                anim_io.find_when_opened(_b.context)
+        except Exception:                      # noqa: BLE001
+            pass
     label, desc = LABELS[name]
     return bpy.props.BoolProperty(name=label, description=desc, get=get, set=set_)
 

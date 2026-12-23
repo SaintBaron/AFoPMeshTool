@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 5),
+    "version": (0, 2, 6),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -12,7 +12,6 @@ bl_info = {
 import shutil
 import os
 _DEBUG = bool(os.environ.get("AFOPMT_DEBUG"))      # (per-mesh reading details in the console)
-import json
 
 # A release downloaded by the updater that couldn't be moved into place while Blender ran (Windows can
 # hold a loaded library) is moved in now, before anything else of the add-on loads. Once it has
@@ -40,10 +39,8 @@ import re
 
 # Data files a complete install carries (no longer downloaded one by one: a missing one means the
 # install is incomplete, and the cure is the whole release zip)
-_LOD_CFG_FILENAME = "lod_presets.cfg"
-_MMB_JSON_FILENAME = "mmb_lod_presets.json"
 _MCLOTH_PY_FILENAME = "mcloth.py"
-_REQUIRED_FILES = (_LOD_CFG_FILENAME, _MMB_JSON_FILENAME, _MCLOTH_PY_FILENAME, "graph_ui.py", "mgraph.py", "ffbv2.py",
+_REQUIRED_FILES = (_MCLOTH_PY_FILENAME, "model_settings.py", "version_rules.py", "graph_ui.py", "mgraph.py", "ffbv2.py",
                    "scene_sync.py", "meshlet.py", "anim_io.py", "juice_io.py", "game_pull.py", "game_ui.py",
                    "sdf_archive.py", "extras_ui.py", "decl_io.py", "cloth_export.py", "updater.py", "features.py", "preflight.py")
 _missing_files = []
@@ -3537,6 +3534,65 @@ def ensure_asset(context):
         return "this scene's model %s can't be read: %s" % (os.path.basename(path), e)
 
 
+def _tabs_now():
+    """The Properties editors showing the Scene tab (where this panel is), to keep them there."""
+    out = []
+    try:
+        for w in bpy.context.window_manager.windows:
+            for a in w.screen.areas:
+                if a.type == 'PROPERTIES' and a.spaces.active.context == 'SCENE':
+                    out.append(a.spaces.active)
+    except Exception:                          # noqa: BLE001
+        pass
+    return out
+
+
+def _keep_tab(spaces):
+    """Blender goes back to the tab last clicked (Object, by default) as soon as a scene that had no
+    active object gets one - which a first import does, taking the user away from this panel. Naming
+    the Scene tab as the chosen one, now and once the new tabs exist, keeps the editor where it was."""
+    if not spaces:
+        return
+
+    def again():
+        for sp in spaces:
+            try:
+                if sp.context != 'SCENE':
+                    sp.context = 'SCENE'
+            except Exception:                  # noqa: BLE001
+                pass
+        return None
+    for sp in spaces:
+        try:
+            sp.context = 'SCENE'
+        except Exception:                      # noqa: BLE001
+            pass
+    try:
+        bpy.app.timers.register(lambda: again(), first_interval=0.05)   # (two timers, so two functions)
+        bpy.app.timers.register(lambda: again(), first_interval=0.4)
+    except Exception:                          # noqa: BLE001
+        pass
+
+
+@bpy.app.handlers.persistent
+def _on_undo(*_args):
+    """After Ctrl+Z or redo: what this tool holds outside the scene follows it - the loaded model is
+    the one the scene names again, and the graph objects in memory are as the scene's lists show."""
+    try:
+        ensure_asset(bpy.context)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] undo: {e}")
+    try:
+        graph_ui.after_undo(bpy.context)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] undo: {e}")
+    try:
+        from . import item_ui
+        item_ui.after_undo(bpy.context)
+    except Exception as e:                     # noqa: BLE001
+        print(f"[AFoPMT] undo: {e}")
+
+
 @bpy.app.handlers.persistent
 def _on_load_post(filepath, *args, **kwargs):
     """After a .blend loads: the model of the scene that is open (not whichever scene comes first). An
@@ -3710,16 +3766,20 @@ def _set_export_uvs(self, value):
 
 class SWOMTSettings(bpy.types.PropertyGroup):
     AssetPath: bpy.props.StringProperty(name="Asset Path", update=_auto_load_mmb)
+    export_lod0_only: bpy.props.BoolProperty(
+        name="Export LOD0 only",
+        description="On: every mesh of the model is written with one LOD, its LOD0, which the game shows at every "
+                    "distance - no LOD1, LOD2 or LOD3 in the file (cloth meshes keep theirs). Off: a mesh you "
+                    "changed or added is written with LOD0 to LOD3, the lower ones made from your LOD0, and "
+                    "meshes you didn't touch keep the LODs they have. LOD objects you made yourself "
+                    "(<mesh>_LOD1 to _LOD3) are written either way",
+        default=True,
+    )
     export_unchanged: bpy.props.BoolProperty(
         name="Write unchanged meshes too",
         default=False,
         description="An export leaves alone every mesh whose object is exactly what the model file holds (it stays byte for byte as it is in the file). On: those are written again from the scene as well",
     )
-    scene_follows_export: bpy.props.BoolProperty(
-        name="Scene shows the export", default=True,
-        description="After an export, replace the exported objects with what the model now holds (read back "
-                    "from the file), so the scene matches the .mmb and its graph objects. The objects as they "
-                    "were are kept, hidden, in a '(before export)' collection")
     # (no longer a choice: every export replaces the file and keeps a .bak of what it replaced)
     overwrite_existing: bpy.props.BoolProperty(
         name="Overwrite existing file", options={'HIDDEN'},
@@ -3742,12 +3802,12 @@ class SWOMTSettings(bpy.types.PropertyGroup):
         name="Force cloth recook", default=False,
         description="Make a small change that alters no geometry in every cloth piece of the .mcloth, so "
                     "the game throws away its cached cloth mapping and builds it again")
-    sec_graph: bpy.props.BoolProperty(name="Graph objects", default=False)
+    sec_graph: bpy.props.BoolProperty(name="Graph objects", default=False,
+                                      update=lambda self, context: _graph_section_opened(self, context))
+    sec_items: bpy.props.BoolProperty(name="Items", default=False)
     sec_anim: bpy.props.BoolProperty(name="Animations", default=False,
                                      update=lambda self, context: _anim_section_opened(self, context))
     sec_materials: bpy.props.BoolProperty(name="Materials", default=False)
-    export_more_open: bpy.props.BoolProperty(name="More options", default=False,
-                                             description="The export's other options")
     keep_original_names: bpy.props.BoolProperty(
         name="Write new files as _MOD", default=True,
         description="On (the default): every file the export would replace (the model, its graph objects, cloth, "
@@ -3755,19 +3815,20 @@ class SWOMTSettings(bpy.types.PropertyGroup):
                     "into a .bak. Off: the export's files take the original names and each original is kept once as "
                     "<name>.bak. What the files hold is the same either way: names inside graph objects are not "
                     "changed")
+    keep_bak: bpy.props.BoolProperty(
+        name="Keep the overwritten file as .bak", default=True,
+        description="Only with 'Write new files as _MOD' off, when the export replaces files. On: each file the "
+                    "export replaces is first kept once as <name>.bak (a .bak that is already there is never "
+                    "replaced). Off: the files are simply overwritten and nothing is kept of what was there")
     export_version: bpy.props.EnumProperty(
         name="Write as", items=lambda self, context: _export_version_items(),
         description="The .mmb version the model is written in. The game reads every version from v11 to "
                     "v17; the latest is the default for every export, whatever version the model was")
-    sec_tools: bpy.props.BoolProperty(name="Tools", default=False)
+    sec_model: bpy.props.BoolProperty(name="Model settings", default=True)
     sec_physics: bpy.props.BoolProperty(name="Dangle physics", default=False)
-    sec_config: bpy.props.BoolProperty(name="Game config", default=False)
-    sec_game: bpy.props.BoolProperty(name="Game files", default=False)
     pose_as_rest: bpy.props.BoolProperty(
         name="Export pose as rest pose", default=False,
         description="Write the armature's current pose into the exported model as its new rest pose")
-    mesh_expanded: bpy.props.BoolVectorProperty(size=32, default=tuple([False]*32))
-    bone_slots_expanded: bpy.props.BoolVectorProperty(size=32, default=tuple([False]*32))
     compute_normals_on_export: bpy.props.BoolProperty(
         name="Compute Normals on Export",
         default=False,
@@ -3807,193 +3868,9 @@ class SWOMTSettings(bpy.types.PropertyGroup):
         get=_get_export_uvs,
         set=_set_export_uvs,
     )
-    export_options_expanded: bpy.props.BoolProperty(
-        name="Export Options",
-        default=True,
-    )
-    force_lod0_mmb_override: bpy.props.StringProperty(
-        name="MMB Filename",
-        description="Original .mmb filename to look up in mmb_lod_presets.json",
-        default="",
-    )
-    force_lod0_output_path: bpy.props.StringProperty(
-        name="Force LOD0 Output Path",
-        default="",
-    )
-    force_lod0_cfg_path: bpy.props.StringProperty(
-        name="LOD Presets CFG",
-        description="Path to an existing lod_presets.cfg to update. Leave empty to generate a new one alongside the asset.",
-        default="",
-        subtype="FILE_PATH",
-    )
-
-def _force_lod0_generate_cfg(mmb_name: str, asset_dir: str, cfg_override: str = "", operator=None) -> str:
-    """
-    Look up mmb_name in mmb_lod_presets.json, find its preset names,
-    then write a modified lod_presets.cfg into asset_dir (or update cfg_override)
-    with those presets having manualLodPixelSteps = {1, 1, 1}.
-    Returns a status message string.
-    """
-    import re as _re
-    plugin_dir = os.path.dirname(os.path.abspath(__file__))
-    json_path = os.path.join(plugin_dir, "mmb_lod_presets.json")
-    cfg_path = cfg_override if cfg_override else os.path.join(plugin_dir, "lod_presets.cfg")
-    out_path = cfg_override if cfg_override else os.path.join(asset_dir, "lod_presets.cfg")
-
-    if not os.path.isfile(json_path):
-        return "mmb_lod_presets.json not found in plugin folder."
-    if not os.path.isfile(cfg_path):
-        return "lod_presets.cfg not found in plugin folder."
-
-    with open(json_path, 'r', encoding='utf-8') as f:
-        db = json.load(f)
-
-    # Match any JSON entry whose mmb name is contained within the asset filename.
-    mmb_stem = os.path.splitext(mmb_name.strip())[0].lower()
-    matches = [e for e in db if os.path.splitext(e['mmb'])[0].lower() in mmb_stem]
-    if not matches:
-        return f"'{mmb_name}' not found in mmb_lod_presets.json."
-    if len(matches) > 1:
-        return f"Multiple entries matched '{mmb_name}' - please specify the exact filename."
-
-    target_presets = set(p.strip().lower() for p in matches[0].get('lod_presets', []))
-    if not target_presets:
-        return f"No LOD presets listed for '{mmb_name}'."
-
-    with open(cfg_path, 'r', encoding='utf-8') as f:
-        cfg_text = f.read()
-
-    def replace_steps(block: str) -> str:
-        """Replace manualLodPixelSteps values with 1, 1, 1 in a preset block."""
-        return _re.sub(
-            r'(manualLodPixelSteps\s*=\s*\{)[^}]*(\})',
-            r'\g<1>\n\t\t\t1,\n\t\t\t1,\n\t\t\t1,\n\t\t\2',
-            block,
-        )
-
-    # Match each preset block - one level of nesting for manualLodPixelSteps {}
-    block_pattern = _re.compile(r'(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})', _re.DOTALL)
-
-    patched = 0
-    def patch_block(m):
-        nonlocal patched
-        block = m.group(0)
-        name_match = _re.search(r'name\s*=\s*"([^"]*)"', block)
-        if name_match and name_match.group(1).strip().lower() in target_presets:
-            patched += 1
-            return replace_steps(block)
-        return block
-
-    new_cfg = block_pattern.sub(patch_block, cfg_text)
-
-    with open(out_path, 'w', encoding='utf-8') as f:
-        f.write(new_cfg)
-
-    return f"Patched {patched} preset(s) for '{mmb_name}' -> lod_presets.cfg updated."
-
-class ForceLOD0(bpy.types.Operator):
-    """Generate a lod_presets.cfg that forces LOD0 for this mesh's presets"""
-    bl_idname  = 'object.force_lod0'
-    bl_label   = 'Force LOD0'
-    bl_options = {'REGISTER'}
-
-    needs_override: bpy.props.BoolProperty(default=False, options={'HIDDEN'})
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def invoke(self, context, event):
-        SWOMT = context.scene.SWOMT
-        mmb_name = os.path.basename(SWOMT.AssetPath) if SWOMT.AssetPath else ''
-        plugin_dir = os.path.dirname(os.path.abspath(__file__))
-        json_path  = os.path.join(plugin_dir, "mmb_lod_presets.json")
-        found = False
-        if mmb_name and os.path.isfile(json_path):
-            with open(json_path, 'r', encoding='utf-8') as f:
-                db = json.load(f)
-            mmb_stem = os.path.splitext(mmb_name)[0].lower()
-            matches = [e for e in db if os.path.splitext(e['mmb'])[0].lower() in mmb_stem]
-            found = len(matches) == 1
-
-        if found:
-            self.needs_override = False
-            return self.execute(context)
-        else:
-            self.needs_override = True
-            SWOMT.force_lod0_mmb_override = mmb_name # fill with current mmb filename
-            return context.window_manager.invoke_props_dialog(self, width=420)
-
-    def draw(self, context):
-        layout = self.layout
-        SWOMT = context.scene.SWOMT
-        mmb_name = os.path.basename(SWOMT.AssetPath) if SWOMT.AssetPath else ''
-        if mmb_name:
-            layout.label(text=f"'{mmb_name}' was not found in mmb_lod_presets.json.")
-        else:
-            layout.label(text="No .mmb file loaded.")
-        layout.label(text="Enter the original .mmb filename to look up:")
-        layout.prop(SWOMT, "force_lod0_mmb_override", text="")
-
-    def execute(self, context):
-        SWOMT = context.scene.SWOMT
-        if self.needs_override:
-            mmb_name = SWOMT.force_lod0_mmb_override.strip()
-        else:
-            mmb_name = os.path.basename(SWOMT.AssetPath) if SWOMT.AssetPath else ''
-
-        if not mmb_name:
-            self.report({'ERROR'}, "No .mmb filename provided.")
-            return {'CANCELLED'}
-
-        asset_dir = os.path.dirname(SWOMT.AssetPath) if SWOMT.AssetPath else ''
-        if not asset_dir:
-            self.report({'ERROR'}, "No asset path loaded.")
-            return {'CANCELLED'}
-
-        cfg_override = SWOMT.force_lod0_cfg_path.strip()
-        msg = _force_lod0_generate_cfg(mmb_name, asset_dir, cfg_override=cfg_override, operator=self)
-        if msg.startswith("Patched"):
-            SWOMT.force_lod0_output_path = cfg_override if cfg_override else os.path.join(asset_dir, "lod_presets.cfg")
-            self.report({'INFO'}, msg)
-        else:
-            SWOMT.force_lod0_output_path = ""
-            self.report({'ERROR'}, msg)
-            return {'CANCELLED'}
-        return {'FINISHED'}
 
 
 # OPERATORS #
-
-class BrowseLodPresetsCfg(bpy.types.Operator):
-    """Select an existing lod_presets.cfg to update"""
-    bl_idname = "object.browse_lod_presets_cfg"
-    bl_label  = "Select lod_presets.cfg"
-
-    filepath:    bpy.props.StringProperty(subtype="FILE_PATH")
-    filter_glob: bpy.props.StringProperty(default="*.cfg", options={'HIDDEN'})
-
-    def invoke(self, context, event):
-        current = context.scene.SWOMT.force_lod0_cfg_path
-        if current:
-            self.filepath = current
-        context.window_manager.fileselect_add(self)
-        return {'RUNNING_MODAL'}
-
-    def execute(self, context):
-        context.scene.SWOMT.force_lod0_cfg_path = self.filepath
-        return {'FINISHED'}
-
-class ClearLodPresetsCfg(bpy.types.Operator):
-    """Clear the selected lod_presets.cfg"""
-    bl_idname = "object.clear_lod_presets_cfg"
-    bl_label  = "Clear lod_presets.cfg selection"
-
-    def execute(self, context):
-        context.scene.SWOMT.force_lod0_cfg_path = ""
-        return {'FINISHED'}
-
-
 
 def _max_weights_for_mesh(mesh):
     """Max bone influences per vertex that the mesh's vertex stride can store.
@@ -4014,25 +3891,6 @@ def _max_weights_for_mesh(mesh):
     if stride == 44:
         return 12
     return max(1, (stride - pos_length) // 2)  # packed uint8 weight+index pairs
-
-def _limit_vertex_weights(obj, limit):
-    """Keep the highest vertex-group weights per vertex, removing the lowest and
-    normalizing the remaining. Returns the number of vertices that were trimmed."""
-    trimmed = 0
-    for v in obj.data.vertices:
-        entries = [(g.group, g.weight) for g in v.groups]
-        if len(entries) <= limit:
-            continue
-        entries.sort(key=lambda e: e[1], reverse=True)
-        for gi, _w in entries[limit:]:
-            obj.vertex_groups[gi].remove([v.index])
-        keep = entries[:limit]
-        total = sum(w for _gi, w in keep)
-        if total > 0:
-            for gi, w in keep:
-                obj.vertex_groups[gi].add([v.index], w / total, 'REPLACE')
-        trimmed += 1
-    return trimmed
 
 
 # --- .mcloth support ---
@@ -4074,150 +3932,6 @@ def _read_vertex_format(buffer, offset, vertex_format):
 
 
 
-class GenerateLODs(bpy.types.Operator):
-    """Generate LOD meshes by decimating the imported LOD0 mesh"""
-    bl_idname = 'object.generate_lods'
-    bl_label = 'Generate LODs'
-    bl_options = {'REGISTER', 'UNDO'}
-
-    mesh_index: bpy.props.IntProperty(options={'HIDDEN'})
-    ratio_lod1: bpy.props.FloatProperty(
-        name="LOD1 Ratio", default=0.5, min=0.01, max=1.0,
-        description="Decimate ratio for LOD1, relative to LOD0")
-    ratio_lod2: bpy.props.FloatProperty(
-        name="LOD2 Ratio", default=0.25, min=0.01, max=1.0,
-        description="Decimate ratio for LOD2, relative to LOD0")
-    ratio_lod3: bpy.props.FloatProperty(
-        name="LOD3 Ratio", default=0.125, min=0.01, max=1.0,
-        description="Decimate ratio for LOD3, relative to LOD0")
-    replace_existing: bpy.props.BoolProperty(
-        name="Replace Existing LOD Objects", default=True,
-        description="Replace LOD 1-3 objects already in the scene")
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def invoke(self, context, event):
-        return context.window_manager.invoke_props_dialog(self)
-
-    def draw(self, context):
-        layout = self.layout
-        mesh = asset.meshes[self.mesh_index]
-        layout.label(text=f"Generate LODs for '{mesh.name}' from LOD0")
-        layout.label(text=f"Max weights per vertex: {_max_weights_for_mesh(mesh)} (vertex stride {mesh.vertex_stride})")
-        for li in range(1, min(len(mesh.lods), 4)):
-            layout.prop(self, f"ratio_lod{li}")
-        layout.prop(self, "replace_existing")
-
-    def execute(self, context):
-        if bpy.context.active_object and bpy.context.active_object.mode == 'EDIT':
-            for window in bpy.context.window_manager.windows:
-                for area in window.screen.areas:
-                    if area.type == 'VIEW_3D':
-                        with bpy.context.temp_override(window=window, area=area):
-                            bpy.ops.object.mode_set(mode='OBJECT')
-                        break
-
-        mesh = asset.meshes[self.mesh_index]
-        if len(mesh.lods) < 2:
-            self.report({'ERROR'}, f"'{mesh.name}' has no LOD1+ entries in the MMB.")
-            return {'CANCELLED'}
-
-        lod0 = mesh.lods[0]
-        lod0_obj = BME.find_object_by_name(lod0.blender_obj_name or f"{mesh.name}_LOD0")
-        if lod0_obj is None or len(lod0_obj.data.vertices) == 0:
-            self.report({'ERROR'}, f"Import '{mesh.name}' LOD0 first.")
-            return {'CANCELLED'}
-
-        # Place generated LODs in the same collection as LOD0
-        if lod0_obj.users_collection:
-            collection = lod0_obj.users_collection[0]
-        else:
-            collection = context.scene.collection
-
-        max_w = _max_weights_for_mesh(mesh)
-        ratios = {1: self.ratio_lod1, 2: self.ratio_lod2, 3: self.ratio_lod3}
-        created, skipped = [], []
-
-        for li in range(1, min(len(mesh.lods), 4)):
-            lod = mesh.lods[li]
-            target_name = f"{mesh.name}_LOD{li}"
-
-            existing = bpy.data.objects.get(lod.blender_obj_name) if lod.blender_obj_name else None
-            if existing is None:
-                existing = bpy.data.objects.get(target_name)
-            if existing is not None:
-                if not self.replace_existing:
-                    skipped.append(target_name)
-                    continue
-                old_data = existing.data
-                bpy.data.objects.remove(existing, do_unlink=True)
-                if old_data is not None and old_data.users == 0:
-                    bpy.data.meshes.remove(old_data)
-
-            # Duplicate LOD0: obj.copy() keeps the parent, matrix_parent_inverse,
-            # modifiers (incl. Armature) and vertex groups.
-            new_obj = lod0_obj.copy()
-            collection.objects.link(new_obj)
-
-            # Strip every other modifier so only the decimate modifier is baked.
-            # (A visible armature modifier would bake the current pose, and hiding it via show_viewport
-            # would instead make the depsgraph return the original un-modified mesh.)
-            #
-            # Strip BEFORE creating the decimate modifier - as removing collection items
-            # invalidates modifier references.
-            #
-            # Armature modifiers are re-created after the bake.
-            arm_mods = [(m.name, m.object) for m in new_obj.modifiers
-                        if m.type == 'ARMATURE']
-            for m in list(new_obj.modifiers):
-                new_obj.modifiers.remove(m)
-
-            dec = new_obj.modifiers.new(name="_gen_lod_decimate", type='DECIMATE')
-            dec.decimate_type = 'COLLAPSE'
-            dec.ratio = ratios[li]
-            dec.use_collapse_triangulate = True
-            try:
-                dg = context.evaluated_depsgraph_get()
-                eval_obj = new_obj.evaluated_get(dg)
-                # preserve_all_data_layers keeps vertex groups, UVs, colors and the
-                # mmb_vertex_order attribute through the decimate.
-                new_data = bpy.data.meshes.new_from_object(
-                    eval_obj, preserve_all_data_layers=True, depsgraph=dg)
-            finally:
-                dec = new_obj.modifiers.get("_gen_lod_decimate")
-                if dec is not None:
-                    new_obj.modifiers.remove(dec)
-                for m_name, m_target in arm_mods:
-                    am = new_obj.modifiers.new(name=m_name, type='ARMATURE')
-                    am.object = m_target
-
-            new_obj.data = new_data
-            new_obj.name = target_name
-            new_obj.data.name = target_name
-
-            # Generated LODs carry LOD0 original indices in mmb_vertex_order;
-            # consumers (e.g. the .mcloth rewriter) pick their source data by this.
-            new_obj["mmb_lod_source"] = 0
-
-            trimmed = _limit_vertex_weights(new_obj, max_w)
-            lod.blender_obj_name = new_obj.name
-            created.append((li, len(new_data.vertices), trimmed))
-
-        if not created and skipped:
-            self.report({'WARNING'},
-                f"Failed to generate - objects already exist: {', '.join(skipped)}. "
-                f"Enable 'Replace Existing LOD Objects' to overwrite them.")
-            return {'CANCELLED'}
-
-        parts = ', '.join(f"LOD{li} ({vc} verts, {tr} trimmed)" for li, vc, tr in created)
-        msg = f"Generated {len(created)} LOD(s) for '{mesh.name}' [max {max_w} weights/vert]: {parts}"
-        if skipped:
-            msg += f" | Skipped existing: {', '.join(skipped)}"
-        self.report({'INFO'}, msg)
-        return {'FINISHED'}
-
 def _lod_obj_name(mesh, lod_index):
     """The object a mesh LOD was imported as (Blender may have given it a suffix), else its usual name."""
     try:
@@ -4229,283 +3943,15 @@ def _lod_obj_name(mesh, lod_index):
 _HELD = " (removed meshes)"
 
 
-def _held_collection(asset):
-    """Where removed meshes' objects wait (not in any scene; kept by a fake user so nothing is lost)."""
-    name = (asset.name or "model") + _HELD
-    c = bpy.data.collections.get(name)
-    if c is None:
-        c = bpy.data.collections.new(name)
-        c.use_fake_user = True
-    return c
 
 
-class RemoveMesh(bpy.types.Operator):
-    """Take this mesh out of the model: its objects leave this scene (kept, not deleted - Revert puts them back) and the export writes the mesh as removed"""
-    bl_idname = "object.remove_mesh"
-    bl_label = "Remove Mesh"
-    bl_options = {'REGISTER', 'UNDO'}
 
-    mesh_index: bpy.props.IntProperty()
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def execute(self, context):
-        from . import scene_sync
-        if not 0 <= self.mesh_index < len(asset.meshes):
-            self.report({'ERROR'}, "No such mesh in the model")
-            return {'CANCELLED'}
-        mesh = asset.meshes[self.mesh_index]
-        held = _held_collection(asset)
-        here = {context.scene.collection, *context.scene.collection.children_recursive}   # (this scene's only)
-        moved = 0
-        for li in range(len(mesh.lods)):
-            obj = bpy.data.objects.get(_lod_obj_name(mesh, li))
-            if not scene_sync.is_model_object(obj, asset, context.scene):
-                continue                       # (a namesake, or not in this scene: left alone)
-            obj["amt_removed_from"] = [("" if c is context.scene.collection else c.name)
-                                       for c in obj.users_collection if c in here]
-            obj["amt_ignore"] = True
-            for c in list(obj.users_collection):
-                if c in here:
-                    c.objects.unlink(obj)
-            if held.objects.get(obj.name) is None:
-                held.objects.link(obj)
-            moved += 1
-        mesh.zeroed_out_in_session = True
-        self.report({'INFO'}, f"'{mesh.name}' removed from the model ({moved} object(s) set aside, not deleted: "
-                              "Revert Mesh puts them back)")
-        return {'FINISHED'}
-
-
-class RevertMesh(bpy.types.Operator):
-    """Put back a mesh taken out with Remove Mesh: its objects return to the collections they were in"""
-    bl_idname = "object.revert_mesh"
-    bl_label = "Revert Mesh"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    mesh_index: bpy.props.IntProperty()
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def execute(self, context):
-        if not 0 <= self.mesh_index < len(asset.meshes):
-            self.report({'ERROR'}, "No such mesh in the model")
-            return {'CANCELLED'}
-        mesh = asset.meshes[self.mesh_index]
-        if not mesh.zeroed_out_in_session:
-            self.report({'WARNING'}, "Mesh was not removed in this session.")
-            return {'CANCELLED'}
-        held = bpy.data.collections.get((asset.name or "model") + _HELD)
-        back = 0
-        for li in range(len(mesh.lods)):
-            obj = bpy.data.objects.get(_lod_obj_name(mesh, li))
-            if obj is None or held is None or held.objects.get(obj.name) is None:
-                continue
-            for cname in obj.get("amt_removed_from", []) or []:
-                c = bpy.data.collections.get(cname) if cname else context.scene.collection
-                if c is not None and c.objects.get(obj.name) is None:
-                    c.objects.link(obj)
-            if all(c is held for c in obj.users_collection):
-                context.scene.collection.objects.link(obj)
-            held.objects.unlink(obj)
-            for k in ("amt_removed_from", "amt_ignore"):
-                if k in obj:
-                    del obj[k]
-            back += 1
-        mesh.zeroed_out_in_session = False
-        self.report({'INFO'}, f"'{mesh.name}' is back in the model ({back} object(s) put back)")
-        return {'FINISHED'}
-
-def _scale_uvs_uv_items(self, context):
-    """Populate UV set enum from the mesh's uv_count."""
-    if asset is None:
-        return []
-    try:
-        mesh = asset.meshes[self.mesh_index]
-    except (IndexError, AttributeError):
-        return []
-    return [(str(i), f"UVMap_{i}", f"UV set {i}") for i in range(mesh.uv_count)]
 
 _uv_linking = [False]     # (one axis following the other must not set the first one again)
 
 
-def _scale_u_update(self, context):
-    # (Blender 5: an operator's properties are set as attributes - self["..."] writes elsewhere)
-    if self.link and not _uv_linking[0]:
-        _uv_linking[0] = True
-        try:
-            self.scale_v = self.scale_u
-        finally:
-            _uv_linking[0] = False
 
 
-def _scale_v_update(self, context):
-    if self.link and not _uv_linking[0]:
-        _uv_linking[0] = True
-        try:
-            self.scale_u = self.scale_v
-        finally:
-            _uv_linking[0] = False
-
-class ScaleUVs(bpy.types.Operator):
-    """Scale a UV layer on all imported LODs of this mesh"""
-    bl_idname = "object.scale_uvs"
-    bl_label = "Scale UVs"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    mesh_index: bpy.props.IntProperty()
-    uv_set: bpy.props.EnumProperty(
-        name="UV Set",
-        description="Which UV map to scale",
-        items=_scale_uvs_uv_items,
-    )
-    scale_u: bpy.props.FloatProperty(name="Scale U", default=1.0, min=0.001, max=1000.0, step=100, update=_scale_u_update)
-    scale_v: bpy.props.FloatProperty(name="Scale V", default=1.0, min=0.001, max=1000.0, step=100, update=_scale_v_update)
-    link: bpy.props.BoolProperty(name="Link", default=True, description="Link Scale U and Scale V together")
-    pivot_u: bpy.props.FloatProperty(name="Pivot U", default=0.0, step=100, description="U coordinate to scale from")
-    pivot_v: bpy.props.FloatProperty(name="Pivot V", default=1.0, step=100, description="V coordinate to scale from")
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def invoke(self, context, event):
-        self.scale_u = 1.0
-        self.scale_v = 1.0
-        self.link = True
-        self.pivot_u = 0.0
-        self.pivot_v = 1.0
-        context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
-        return context.window_manager.invoke_props_dialog(self, width=260)
-
-    def draw(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        layout = self.layout
-        layout.label(text=f"Mesh: {mesh.name}")
-        if mesh.uv_count > 1:
-            layout.prop(self, "uv_set")
-        row = layout.row(align=True)
-        row.prop(self, "scale_u")
-        row.prop(self, "link", text="", icon='LINKED' if self.link else 'UNLINKED')
-        row.prop(self, "scale_v")
-        pivot_row = layout.row(align=True)
-        pivot_row.prop(self, "pivot_u")
-        pivot_row.prop(self, "pivot_v")
-
-    def execute(self, context):
-        # Exit edit mode first - UV data changes on obj.data are not reflected while the object is being edited.
-        if context.active_object and context.active_object.mode == 'EDIT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        mesh = asset.meshes[self.mesh_index]
-        uv_index = int(self.uv_set) if self.uv_set else 0
-        layer_name = f"UVMap_{uv_index}"
-        affected = 0
-        seen_data = set() # guard against LODs that share the same mesh data block
-        for li, lod in enumerate(mesh.lods):
-            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
-            obj = bpy.data.objects.get(obj_name)
-            if obj is None or obj.type != 'MESH':
-                continue
-            if obj.data.name in seen_data:
-                continue
-            seen_data.add(obj.data.name)
-            uv_layer = obj.data.uv_layers.get(layer_name)
-            if uv_layer is None:
-                continue
-            # Scale from the chosen pivot: new = pivot + (uv - pivot) * scale (linked: one value for both)
-            pu, pv = self.pivot_u, self.pivot_v
-            su = self.scale_u
-            sv = su if self.link else self.scale_v
-            import numpy as _np
-            if hasattr(uv_layer, "uv"):        # (Blender 4+: the per-corner vectors; .data is going away)
-                coll, attr = uv_layer.uv, "vector"
-            else:
-                coll, attr = uv_layer.data, "uv"
-            a = _np.empty(len(coll) * 2, _np.float32)
-            coll.foreach_get(attr, a)
-            a[0::2] = pu + (a[0::2] - pu) * su
-            a[1::2] = pv + (a[1::2] - pv) * sv
-            coll.foreach_set(attr, a)
-            obj.data.update()
-            affected += 1
-        if affected == 0:
-            self.report({'WARNING'}, f"No imported LODs found for '{mesh.name}' with UV layer '{layer_name}'")
-        else:
-            self.report({'INFO'}, f"Scaled {layer_name} by ({self.scale_u}, {self.scale_v}) from pivot ({self.pivot_u}, {self.pivot_v}) on {affected} LOD(s) of '{mesh.name}'")
-        return {'FINISHED'}
-
-
-class RenameMesh(bpy.types.Operator):
-    """Rename a mesh and patch its name in the .mmb file in place"""
-    bl_idname = "object.rename_mesh"
-    bl_label = "Rename Mesh"
-
-    mesh_index: bpy.props.IntProperty()
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def invoke(self, context, event):
-        old_name = asset.meshes[self.mesh_index].name
-        # Re-register a Scene property with maxlen set to the original name length.
-        # Blender enforces maxlen natively in the text widget — this is the only
-        # reliable way to hard-lock the input length dynamically.
-        bpy.types.Scene.mmb_rename_input = bpy.props.StringProperty(
-            name="New Name",
-            maxlen=len(old_name),
-        )
-        context.scene.mmb_rename_input = old_name
-        # Center the dialog on screen
-        context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
-        return context.window_manager.invoke_props_dialog(self, width=380)
-
-    def draw(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        layout = self.layout
-        layout.label(text=f"Original: {mesh.name}")
-        layout.label(text=f"Max length: {len(mesh.name)} characters")
-        layout.prop(context.scene, "mmb_rename_input", text="New Name")
-
-    def execute(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        old_name = mesh.name
-        new_name = context.scene.mmb_rename_input.strip()
-
-        if len(new_name) == 0:
-            self.report({'ERROR'}, "Name cannot be empty.")
-            return {'CANCELLED'}
-
-        if len(new_name) > len(old_name):
-            self.report({'ERROR'}, f"Name too long. Max {len(old_name)} characters.")
-            return {'CANCELLED'}
-
-        # Stage the rename — original .mmb is never touched.
-        # The patch is written to the _MOD copy when the user exports a LOD.
-        mesh.pending_rename_new = new_name
-        mesh.name = new_name
-
-        # Rename any already-imported Blender objects so Export can still find them
-        for li, lod in enumerate(mesh.lods):
-            old_obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{old_name}_LOD{li}"
-            new_obj_name = f"{new_name}_LOD{li}"
-            obj = bpy.data.objects.get(old_obj_name)
-            if obj is not None:
-                obj.name = new_obj_name
-                if obj.data is not None:
-                    obj.data.name = new_obj_name
-                lod.blender_obj_name = obj.name  # use obj.name in case Blender de-duped it
-
-        # the graph objects showing this mesh need the new name too: ask for them if none is linked
-        if not graph_ui.has_links(context):
-            graph_ui.prompt_select(context, f"Select the .mgraphobject that shows '{old_name}' so it "
-                                            f"gets the new name on export (or Cancel).")
-        return {'FINISHED'}
 
 
 def _compute_inv_bind_from_skeleton(bone_name):
@@ -4575,88 +4021,8 @@ def _compute_inv_bind_from_skeleton(bone_name):
         return None
 
 
-def _read_donor_matrix(donor_path, target_bone_name, mesh_name):
-    """
-    Search a donor MMB file for a mesh bone slot that maps to target_bone_name
-    """
-    try:
-        donor_mmb = get_merged_mmb(donor_path)
-        f = donor_mmb
-        f.seek(0)
-        br.string(f, 3)
-        version = br.uint8(f)
-        f.seek(4, 1)
-        if version >= 15:
-            f.seek(4, 1)
-
-        bone_count = br.uint32(f)
-        donor_bone_index = None
-        for i in range(bone_count):
-            nlen = unpack('<H', f.read(2))[0]
-            name = br.string(f, nlen)
-            f.seek(64, 1)
-            f.seek(2, 1)
-            if name == target_bone_name:
-                donor_bone_index = i
-
-        if donor_bone_index is None:
-            return None
-
-        mesh_count = br.uint32(f)
-        fallback_matrix = None
-        for mi in range(mesh_count):
-            nlen = unpack('<H', f.read(2))[0]
-            dname = br.string(f, nlen).rstrip('\x00')
-            f.seek(48, 1); f.seek(1, 1)
-            x_count = br.uint8(f); f.seek(1, 1); f.seek(4 * x_count, 1)
-            u_count = br.uint16(f)
-            slots = []
-            for b in range(u_count):
-                mat = unpack('<16f', f.read(64))
-                idx = br.uint16(f)
-                slots.append((idx, mat))
-            for idx, mat in slots:
-                if idx == donor_bone_index:
-                    if dname == mesh_name:
-                        return mat
-                    if fallback_matrix is None:
-                        fallback_matrix = mat
-            if version not in (11, 12, 13, 14, 15, 16, 17):
-                break
-            if u_count > 0 and version != 12:
-                f.seek(1 if version in (13, 14) else 2, 1)
-                lod_info_type = br.uint8(f)
-            else:
-                lod_info_type = 0 if version in (12, 13) else br.uint8(f)
-            lod_count = br.uint8(f); f.seek(4, 1)
-            for _ in range(lod_count):
-                f.seek(36, 1)
-                if lod_info_type == 2:
-                    f.seek(28, 1)
-            uv_count = br.uint8(f); f.seek(4 * uv_count, 1)
-            if version in (16, 17):
-                color_count = br.uint8(f); f.seek(4 * color_count, 1)
-                f.seek(4, 1); count_c = br.uint8(f); f.seek(4 * count_c, 1)
-            else:
-                f.seek(4, 1); color_count = br.uint8(f); f.seek(4 * color_count, 1)
-            f.seek(4, 1)
-            f.seek(20 if version == 17 else 16, 1)
-        return fallback_matrix
-    except Exception as e:
-        print(f"[AFoPMT] Donor Matrix Error: {e}")
-        return None
 
 
-def _bone_search_cb(self, context, edit_text):
-    """filters skeleton bone names by typed text"""
-    if asset is None:
-        return []
-    edit_lower = edit_text.lower()
-    return [
-        b.name
-        for b in asset.bones
-        if edit_lower in b.name.lower()
-    ]
 
 
 # Vertex strides whose bone-slot index is written as a single byte on export,
@@ -4782,249 +4148,6 @@ def _add_or_reuse_mesh_bone_slot(mesh, new_skel_idx, new_matrix, used_slots_cach
     return 'appended', None
 
 
-class RemapMeshBone(bpy.types.Operator):
-    """Remap a mesh bone slot to a different bone"""
-    bl_idname = "object.remap_mesh_bone"
-    bl_label = "Remap Bone Slot"
-
-    mesh_index: bpy.props.IntProperty()
-    slot_index: bpy.props.IntProperty()
-
-    new_bone_name: bpy.props.StringProperty(
-        name="New Bone",
-        description="Skeleton bone to remap this slot to",
-        search=_bone_search_cb,
-        search_options={'SORT'},
-    )
-    use_auto: bpy.props.BoolProperty(
-        name="Auto",
-        description="Derive the inverse bind matrix from the loaded skeleton (Recommended). Uncheck to select a donor MMB file instead.",
-        default=True,
-    )
-    donor_path: bpy.props.StringProperty(
-        name="Donor MMB",
-        description="An MMB file whose mesh already references the new bone",
-        subtype="FILE_PATH",
-    )
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def invoke(self, context, event):
-        mesh = asset.meshes[self.mesh_index]
-        mesh_bones_list = list(mesh.mesh_bones.keys())
-        current_skel_idx = mesh_bones_list[self.slot_index]
-        self.new_bone_name = asset.bones[current_skel_idx].name if current_skel_idx < len(asset.bones) else ""
-        self.use_auto = True
-        self.donor_path = ""
-        context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
-        return context.window_manager.invoke_props_dialog(self, width=450)
-
-    def draw(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        mesh_bones_list = list(mesh.mesh_bones.keys())
-        current_skel_idx = mesh_bones_list[self.slot_index]
-        current_name = asset.bones[current_skel_idx].name if current_skel_idx < len(asset.bones) else str(current_skel_idx)
-        layout = self.layout
-        layout.label(text=f"Mesh: {mesh.name}   Slot: {self.slot_index}   Current: {current_name}")
-        layout.separator()
-        layout.prop(self, "new_bone_name", text="New Bone", icon="BONE_DATA")
-        layout.separator()
-        layout.prop(self, "use_auto")
-        if not self.use_auto:
-            layout.label(text="Donor MMB - an MMB file whose mesh already uses the new bone:", icon="FILE")
-            layout.prop(self, "donor_path", text="")
-
-    def execute(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        new_name = self.new_bone_name.strip()
-
-        if not new_name:
-            self.report({'ERROR'}, "Bone name cannot be empty")
-            return {'CANCELLED'}
-
-        new_skel_idx = next((i for i, b in enumerate(asset.bones) if b.name == new_name), None)
-        if new_skel_idx is None:
-            self.report({'ERROR'}, f"Bone '{new_name}' not found in skeleton")
-            return {'CANCELLED'}
-
-        mesh_bones_list = list(mesh.mesh_bones.keys())
-        if self.slot_index >= len(mesh_bones_list):
-            self.report({'ERROR'}, "Slot index out of range")
-            return {'CANCELLED'}
-
-        old_skel_idx = mesh_bones_list[self.slot_index]
-        old_name = asset.bones[old_skel_idx].name if old_skel_idx < len(asset.bones) else str(old_skel_idx)
-
-        if old_skel_idx == new_skel_idx:
-            self.report({'INFO'}, "Slot already maps to that bone")
-            return {'FINISHED'}
-
-        if new_skel_idx in mesh_bones_list:
-            self.report({'ERROR'}, f"Slot already has '{new_name}' at position {mesh_bones_list.index(new_skel_idx)}")
-            return {'CANCELLED'}
-
-        # Get the inverse bind matrix
-        # Auto: derive directly from the loaded skeleton (Recommended).
-        # Manual: read from a donor MMB file.
-        if self.use_auto:
-            new_matrix = _compute_inv_bind_from_skeleton(new_name)
-            if new_matrix is None:
-                self.report({'ERROR'},
-                    f"Could not derive inv_bind for '{new_name}' from the loaded skeleton. "
-                    f"Uncheck Auto and supply a donor MMB instead.")
-                return {'CANCELLED'}
-        else:
-            donor_path = self.donor_path.strip()
-            if not donor_path or not os.path.isfile(donor_path):
-                self.report({'ERROR'}, "Please select a valid donor MMB file.")
-                return {'CANCELLED'}
-            new_matrix = _read_donor_matrix(donor_path, new_name, mesh.name)
-            if new_matrix is None:
-                self.report({'ERROR'},
-                    f"Donor file found but '{new_name}' is not referenced by any mesh in it. "
-                    f"Choose a donor MMB whose mesh already uses that bone.")
-                return {'CANCELLED'}
-
-        # Stage both the skeleton index AND the matrix for export
-        mesh.pending_bone_remaps[self.slot_index] = (new_skel_idx, new_matrix)
-
-        # Update mesh.mesh_bones
-        new_mesh_bones = {}
-        for slot_i, (skel_idx, matrix) in enumerate(mesh.mesh_bones.items()):
-            if slot_i == self.slot_index:
-                new_mesh_bones[new_skel_idx] = new_matrix
-            else:
-                new_mesh_bones[skel_idx] = matrix
-        mesh.mesh_bones = new_mesh_bones
-
-        # Rename the vertex group on any already-imported objects
-        for li, lod in enumerate(mesh.lods):
-            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
-            obj = bpy.data.objects.get(obj_name)
-            if obj is not None:
-                vg = obj.vertex_groups.get(old_name)
-                if vg is not None:
-                    vg.name = new_name
-
-        source = "skeleton" if self.use_auto else "donor MMB"
-        self.report({'INFO'}, f"Slot {self.slot_index}: '{old_name}' to '{new_name}' via {source} (will patch on export)")
-        return {'FINISHED'}
-
-class AddMeshBone(bpy.types.Operator):
-    """Add a new bone slot to this mesh's bone table"""
-    bl_idname = "object.add_mesh_bone"
-    bl_label = "Add Bone Slot"
-
-    mesh_index: bpy.props.IntProperty()
-
-    new_bone_name: bpy.props.StringProperty(
-        name="New Bone",
-        description="Bone to add as a new slot",
-        search=_bone_search_cb,
-        search_options={'SORT'},
-    )
-    use_auto: bpy.props.BoolProperty(
-        name="Auto",
-        description="Derive the inverse bind matrix from the loaded skeleton (Recommended). Uncheck to select a donor MMB file instead.",
-        default=True,
-    )
-    donor_path: bpy.props.StringProperty(
-        name="Donor MMB",
-        description="An MMB file whose mesh already references the new bone",
-        subtype="FILE_PATH",
-    )
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def invoke(self, context, event):
-        self.new_bone_name = ""
-        self.use_auto = True
-        self.donor_path = ""
-        context.window.cursor_warp(context.window.width // 2, context.window.height // 2)
-        return context.window_manager.invoke_props_dialog(self, width=450)
-
-    def draw(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        layout = self.layout
-        layout.label(text=f"Mesh: {mesh.name}   Current slots: {len(mesh.mesh_bones)}")
-        layout.separator()
-        layout.prop(self, "new_bone_name", text="New Bone", icon="BONE_DATA")
-        layout.separator()
-        layout.prop(self, "use_auto")
-        if not self.use_auto:
-            layout.label(text="Donor MMB - an MMB file whose mesh already uses the new bone:", icon="FILE")
-            layout.prop(self, "donor_path", text="")
-
-    def execute(self, context):
-        mesh = asset.meshes[self.mesh_index]
-        new_name = self.new_bone_name.strip()
-
-        if not new_name:
-            self.report({'ERROR'}, "Bone name cannot be empty.")
-            return {'CANCELLED'}
-
-        new_skel_idx = next((i for i, b in enumerate(asset.bones) if b.name == new_name), None)
-        if new_skel_idx is None:
-            self.report({'ERROR'}, f"Bone '{new_name}' not found in skeleton.")
-            return {'CANCELLED'}
-
-        if new_skel_idx in mesh.mesh_bones:
-            self.report({'ERROR'}, f"'{new_name}' is already in this mesh's bone table.")
-            return {'CANCELLED'}
-
-        # Check it's not already staged for addition
-        if any(idx == new_skel_idx for idx, _ in mesh.pending_bone_additions):
-            self.report({'ERROR'}, f"'{new_name}' is already staged for addition.")
-            return {'CANCELLED'}
-
-        # Get the inverse bind matrix.
-        # Auto: derive directly from the loaded skeleton (Recommended).
-        # Manual: read from a donor MMB file.
-        if self.use_auto:
-            new_matrix = _compute_inv_bind_from_skeleton(new_name)
-            if new_matrix is None:
-                self.report({'ERROR'},
-                    f"Could not derive inv_bind for '{new_name}' from the loaded skeleton. "
-                    f"Uncheck Auto and supply a donor MMB instead.")
-                return {'CANCELLED'}
-        else:
-            donor_path = self.donor_path.strip()
-            if not donor_path or not os.path.isfile(donor_path):
-                self.report({'ERROR'}, "Please select a valid donor MMB file.")
-                return {'CANCELLED'}
-            new_matrix = _read_donor_matrix(donor_path, new_name, mesh.name)
-            if new_matrix is None:
-                self.report({'ERROR'},
-                    f"Donor file found but '{new_name}' is not referenced by any mesh in it. "
-                    f"Choose a donor MMB whose mesh already uses that bone.")
-                return {'CANCELLED'}
-
-        # Stage the addition - reuses an unused slot in place if this mesh's vertex is uint8 limited.
-        status, info = _add_or_reuse_mesh_bone_slot(mesh, new_skel_idx, new_matrix)
-        if status == 'full':
-            self.report({'ERROR'},
-                f"'{mesh.name}' uses a vertex stride limited to 256 bone slots (uint8) and has "
-                f"no un-weighted slot to reuse.")
-            return {'CANCELLED'}
-
-        # Create the vertex group on any already-imported Blender objects
-        for li, lod in enumerate(mesh.lods):
-            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
-            obj = bpy.data.objects.get(obj_name)
-            if obj is not None and obj.vertex_groups.get(new_name) is None:
-                obj.vertex_groups.new(name=new_name)
-
-        source = "skeleton" if self.use_auto else "donor MMB"
-        if status == 'reused':
-            self.report({'INFO'},
-                f"'{new_name}' staged via {source}, reusing unused slot {info} (will patch on export)")
-        else:
-            self.report({'INFO'}, f"'{new_name}' staged for addition via {source} (will patch on export)")
-        return {'FINISHED'}
 
 def _read_donor_skeleton(donor_path: str):
     """
@@ -5449,7 +4572,7 @@ class MergeSkeletons(bpy.types.Operator):
 
     bl_idname = "object.merge_skeletons"
     bl_label = "Merge Skeleton"
-    bl_options = {'REGISTER'}
+    bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
     filter_glob: bpy.props.StringProperty(default="*.mmb;*.mmb.bak", options={'HIDDEN'})
@@ -5471,97 +4594,6 @@ class MergeSkeletons(bpy.types.Operator):
         # performs the merge once the user confirms which bones to include.
         bpy.ops.object.merge_skeletons_pick_bones('INVOKE_DEFAULT', filepath=self.filepath)
         return {'FINISHED'}
-
-class AddBonesFromVertexGroups(bpy.types.Operator):
-    """Add a bone slot for every vertex group to this mesh's bone table"""
-
-    # Scan the imported mesh objects for this asset entry and add a bone slot for every
-    # vertex group whose name matches a skeleton bone but is not yet in the bone table.
-    # Inverse bind matrices are derived automatically from the loaded skeleton.
-
-    bl_idname = "object.add_bones_from_vertex_groups"
-    bl_label = "Add Bone Slots from Vertex Groups"
-    bl_options = {'REGISTER'}
-
-    mesh_index: bpy.props.IntProperty()
-
-    @classmethod
-    def poll(cls, context):
-        return asset is not None
-
-    def execute(self, context):
-        mesh = asset.meshes[self.mesh_index]
-
-        # Build a set of skeleton bone names for lookup
-        skel_name_to_idx = {b.name: i for i, b in enumerate(asset.bones)}
-
-        # Build the set of skeleton indices already in this mesh's bone table
-        # (including any pending additions not yet written to file)
-        existing_skel_indices = set(mesh.mesh_bones.keys())
-        existing_skel_indices.update(idx for idx, _ in mesh.pending_bone_additions)
-
-        # Collect vertex group names from all imported LOD objects for this mesh
-        vg_names = set()
-        for li, lod in enumerate(mesh.lods):
-            obj_name = lod.blender_obj_name if lod.blender_obj_name else f"{mesh.name}_LOD{li}"
-            obj = bpy.data.objects.get(obj_name)
-            if obj is not None and obj.type == 'MESH':
-                for vg in obj.vertex_groups:
-                    vg_names.add(vg.name)
-
-        if not vg_names:
-            self.report({'WARNING'}, "No vertex groups found on any imported LOD for this mesh.")
-            return {'CANCELLED'}
-
-        added = []
-        reused_slots = []
-        skipped_no_bone = []
-        skipped_already = []
-        skipped_full = []
-        # All bones here target the same mesh, so the used-slots scan only runs once.
-        used_slots_cache = {}
-
-        for vg_name in sorted(vg_names):
-            skel_idx = skel_name_to_idx.get(vg_name)
-            if skel_idx is None:
-                skipped_no_bone.append(vg_name)
-                continue
-            if skel_idx in existing_skel_indices:
-                skipped_already.append(vg_name)
-                continue
-
-            inv_bind = _compute_inv_bind_from_skeleton(vg_name)
-            if inv_bind is None:
-                self.report({'WARNING'}, f"Could not compute inv_bind for '{vg_name}' - skipping.")
-                continue
-
-            status, info = _add_or_reuse_mesh_bone_slot(mesh, skel_idx, inv_bind, used_slots_cache=used_slots_cache)
-            if status == 'full':
-                skipped_full.append(vg_name)
-                continue
-            existing_skel_indices.add(skel_idx)
-            added.append(vg_name)
-            if status == 'reused':
-                reused_slots.append((vg_name, info))
-
-        if added:
-            msg = f"Added {len(added)} bone slot(s): {', '.join(added)}"
-            if reused_slots:
-                msg += f". {len(reused_slots)} reused an existing unused slot"
-            self.report({'INFO'}, msg)
-        elif skipped_already and not skipped_no_bone and not skipped_full:
-            self.report({'INFO'}, "All vertex groups are already in the bone table.")
-        else:
-            self.report({'WARNING'},
-                f"No new slots added. "
-                f"{len(skipped_already)} already present, "
-                f"{len(skipped_full)} blocked (mesh's bone slots are full and have no "
-                f"unused slot to reuse), "
-                f"{len(skipped_no_bone)} not in skeleton: {', '.join(skipped_no_bone[:5])}"
-                + (" ..." if len(skipped_no_bone) > 5 else ""))
-
-        return {'FINISHED'}
-
 
 
 def _restore_export_swaps(original_data, lod_fill):
@@ -5605,6 +4637,27 @@ def _export_version_items():
 
 
 def _write_version(context, path, rep):
+    """The exported model written as the version chosen, then held against what the game's own
+    models of that version have (version_rules): what has one right answer is put right, the rest
+    is reported as a warning. -> lines."""
+    lines = _write_version_only(context, path, rep)
+    try:
+        from . import version_rules
+        lines += version_rules.fix(path)
+        odd = version_rules.check(path)
+        for ln in odd[:8]:
+            rep.report({'WARNING'}, ln[:500])
+        if len(odd) > 8:
+            rep.report({'WARNING'}, f"...and {len(odd) - 8} more to look at (listed in the console)")
+        for ln in odd:
+            print("[AFoPMT] to look at: " + ln)
+    except Exception as e:
+        import traceback; traceback.print_exc()
+        print(f"[AFoPMT] the model wasn't checked against the game's: {e}")
+    return lines
+
+
+def _write_version_only(context, path, rep):
     """The exported model rewritten as the version chosen to write (Write as): only its header
     changes. Cluster data, which only v16+ holds, is dropped first for an older version. -> lines."""
     from . import mmb_version as MV
@@ -5613,8 +4666,10 @@ def _write_version(context, path, rep):
         want = int(context.scene.SWOMT.export_version or MV.LATEST)
     except (TypeError, ValueError):
         want = MV.LATEST
+    from . import model_settings
     have = MV.file_version(path)
     if have is None or have == want:
+        model_settings.pending_rt.clear()
         return []
     lines = []
     if want < 16:
@@ -5622,7 +4677,17 @@ def _write_version(context, path, rep):
         if plain:
             lines.append(f"{len(plain)} mesh(es) made plain LOD meshes (cluster data needs v16+)")
     notes = MV.convert_file(path, want)
+    if have in (11, 12) and want >= 13:           # (a version without root bones: worked out, not left 0)
+        try:
+            if scene_sync.write_root_bones(path, force=True):
+                notes = [n.replace("given root bone 0", "given the root bone their weights say") for n in notes]
+        except Exception as e:
+            print(f"[AFoPMT] root bone: {e}")
     lines.insert(0, f"written as v{want} (it was v{have})" + (": " + "; ".join(notes) if notes else ""))
+    try:                                       # (values set in Model settings that only the new version holds)
+        lines += model_settings.apply_late(path)
+    except Exception as e:
+        print(f"[AFoPMT] model settings: {e}")
     return lines
 
 
@@ -5652,11 +4717,26 @@ class ExportAllLODs:
         result = {'CANCELLED'}
         try:
             scene_sync.export_skip.clear()
+            scene_sync.stale_unskipped.clear()
+            try:                               # (kept for the LODs: which meshes this export changes)
+                scene_sync.unchanged_at_start[0] = set(scene_sync.unchanged_objects(asset, context.scene.SWOMT.AssetPath))
+            except Exception as e:
+                print(f"[AFoPMT] {e}")
+                scene_sync.unchanged_at_start[0] = None
             if not context.scene.SWOMT.export_unchanged:
-                try:
-                    scene_sync.export_skip.update(scene_sync.unchanged_objects(asset, context.scene.SWOMT.AssetPath))
-                except Exception as e:
-                    print(f"[AFoPMT] {e}")
+                scene_sync.export_skip.update(scene_sync.unchanged_at_start[0] or ())
+                # (an untouched mesh given LOD objects by hand - <mesh>_LOD1 to _LOD3 - is written all the
+                # same: its LODs are what changed)
+                for _m in asset.meshes:
+                    if not _m.lods:
+                        continue
+                    _n = _m.lods[0].blender_obj_name or f"{_m.name}_LOD0"
+                    if _n in scene_sync.export_skip and any(
+                            (_o := bpy.data.objects.get((_m.lods[_li].blender_obj_name if _li < len(_m.lods) else "")
+                                                        or f"{_m.name}_LOD{_li}")) is not None
+                            and _o.type == 'MESH' and _o.name not in scene_sync.export_skip
+                            for _li in range(1, scene_sync.STANDARD_LODS)):
+                        scene_sync.export_skip.discard(_n)
                 # (unchanged, but its other LODs in the file still hold an older model - a file exported
                 # before LODs followed LOD0: written again, its LODs made from its LOD0)
                 try:
@@ -5665,7 +4745,8 @@ class ExportAllLODs:
                         _n = _m.lods[0].blender_obj_name or f"{_m.name}_LOD0"
                         if _n in scene_sync.export_skip:
                             scene_sync.export_skip.discard(_n)
-                            print(f"[AFoPMT] {_m.name}: its other LODs in the file aren't its LOD0's - they're made again from it")
+                            scene_sync.stale_unskipped.add(_n)
+                            print(f"[AFoPMT] {_m.name}: its other LODs in the file aren't its LOD0's - it is written again")
                 except Exception as e:
                     print(f"[AFoPMT] LODs not checked: {e}")
                 if scene_sync.export_skip:
@@ -5701,7 +4782,10 @@ class ExportAllLODs:
         return result
 
     def _execute(self, context):
-        if bpy.context.active_object and bpy.context.active_object.mode == 'EDIT':
+        # Edit, Sculpt and the paint modes keep their work in the mode's own data (a sculpt with
+        # Dyntopo most of all): leaving the mode is what puts it on the mesh the export reads.
+        if bpy.context.active_object and bpy.context.active_object.mode != 'OBJECT':
+            print(f"[AFoPMT] left {bpy.context.active_object.mode.replace('_', ' ').title()} mode for the export, so its changes are on the mesh")
             for window in bpy.context.window_manager.windows:
                 for area in window.screen.areas:
                     if area.type == 'VIEW_3D':
@@ -5754,6 +4838,10 @@ class ExportAllLODs:
         # an object renamed in the scene renames its mesh (rather than: old mesh removed, new one added)
         renames = []
         try:
+            scene_lines += scene_sync.restore_cloth_names(asset)
+        except Exception:
+            import traceback; traceback.print_exc()
+        try:
             renames = scene_sync.take_scene_renames(asset)
             scene_lines += [f"mesh '{was}' renamed '{now}' (its object was renamed)" for _i, was, now in renames]
         except Exception:
@@ -5793,6 +4881,14 @@ class ExportAllLODs:
                 # a mesh that drew nothing and has geometry again: its other LODs are made from it
                 elif o0 is not None and o0.type == 'MESH' and len(o0.data.vertices) and m.zeroed_out_in_mmb:
                     replaced.add(m.index)
+        # One LOD (the default): a mesh that was changed, replaced or added is written with its LOD0
+        # alone - see scene_sync.drop_lods. Cloth meshes keep their LODs (the .mcloth has rows for each).
+        _all_lods = not SWOMT.export_lod0_only
+        scene_sync.LOD0_ONLY[0] = not _all_lods
+        scene_sync.new_mesh_lods.clear()
+        _unch = scene_sync.unchanged_at_start[0]   # (None: can't tell what changed - only replaced meshes count)
+        _replaced0 = set(replaced)                  # (another vertex count, or geometry where there was none)
+        single = set()
         lod_fill = []
         try:                                   # (a failure here puts back every mesh swapped so far)
             for m in asset.meshes:
@@ -5820,15 +4916,52 @@ class ExportAllLODs:
                 replaced |= scene_sync.stale_lod_meshes(asset, src_path)
             except Exception as e:
                 print(f"[AFoPMT] {e}")
+            # (an object that is exactly what the file holds keeps its file's LODs: 'left over' LODs are
+            # only believed of it when the check against the original said so - with every mesh written,
+            # a game mesh whose LODs differ from its LOD0, a door without its fittings, was taken for one)
+            if _unch is not None:
+                for mi in list(replaced - _replaced0):
+                    _n0 = asset.meshes[mi].lods[0].blender_obj_name or f"{asset.meshes[mi].name}_LOD0"
+                    if _n0 in _unch and _n0 not in scene_sync.stale_unskipped:
+                        replaced.discard(mi)
+            # Which meshes this export changes, and what LODs each is written with: one (the default),
+            # or LOD0 to LOD3 - with Export LOD0 only off, or where the scene has LOD objects made by hand
+            # for it. Cloth meshes keep the LODs they have (the .mcloth has rows for each).
+            four = set()
+            for m in asset.meshes:
+                if not m.lods or m.zeroed_out_in_session or m.name.endswith(('_CLOTH_RENDER', '_CLOTH_SIM')):
+                    continue
+                _n0 = m.lods[0].blender_obj_name or f"{m.name}_LOD0"
+                o0 = BME.find_object_by_name(_n0)
+                if o0 is None or o0.type != 'MESH' or not len(o0.data.vertices) or _n0 in scene_sync.export_skip:
+                    continue
+                _hand = [BME.find_object_by_name((m.lods[li].blender_obj_name if li < len(m.lods) else "") or f"{m.name}_LOD{li}")
+                         for li in range(1, scene_sync.STANDARD_LODS)]
+                _hand = [o for o in _hand if o is not None and o.type == 'MESH']
+                _changed = m.index in replaced or (_unch is not None and (_n0 not in _unch or any(o.name not in _unch for o in _hand)))
+                if not _changed:
+                    continue
+                if _all_lods or _hand:
+                    four.add(m.index)
+                    replaced.add(m.index)      # (its LODs not in the scene are made from its LOD0)
+                elif len(m.lods) > 1:
+                    single.add(m.index)        # (by its place in the model: an export may rename it)
+                _extra = [o.name for o in bpy.data.objects
+                          if o.type == 'MESH' and re.fullmatch(re.escape(m.name) + r"_LOD([4-9]|\d\d+)", o.name)]
+                if _extra:
+                    scene_lines.append(f"{', '.join(_extra[:3])}: not written - a mesh has LOD0 to LOD3")
             for mi in replaced:
                 m = asset.meshes[mi]
+                if m.index in single:
+                    continue
                 o0 = BME.find_object_by_name(m.lods[0].blender_obj_name or f"{m.name}_LOD0")
                 if o0 is None:
                     continue
-                for li in range(1, len(m.lods)):
+                # (LODs past LOD3 of a mesh that is written with four are taken out again: not made)
+                for li in range(1, min(len(m.lods), scene_sync.STANDARD_LODS) if m.index in four else len(m.lods)):
                     if BME.find_object_by_name(m.lods[li].blender_obj_name or f"{m.name}_LOD{li}") is None:
                         d0 = next((d for n_, (o_, d) in original_data.items() if o_ is o0), o0.data)
-                        t = scene_sync.make_lod_object(o0, d0, f"{m.name}_LOD{li}", li)
+                        t = scene_sync.make_lod_object(o0, d0, f"{m.name}_LOD{li}", li, scene_sync.lod_ratio(m, li))
                         was_ = t.data
                         BME._triangulate_object(t, compute_normals=context.scene.SWOMT.compute_normals_on_export)
                         if t.data is not was_ and was_.users == 0:
@@ -5907,11 +5040,54 @@ class ExportAllLODs:
             except Exception as e:
                 import traceback; traceback.print_exc()
                 self._rep.report({'ERROR'}, f"Adding new meshes failed: {e}")
+        scene_sync.LOD0_ONLY[0] = False
+        if not _all_lods:
+            try:
+                _sk1 = scene_sync.parse_bytes(scene_sync._read_bytes(mod_file))
+                _one = {m.index for m in _sk1.meshes
+                        if len(m.lods) > 1 and m.index not in four
+                        and not (scene_sync.new_mesh_lods.get(m.name) or {0}) - {0}
+                        and not m.name.endswith(('_CLOTH_RENDER', '_CLOTH_SIM'))}
+                _oned = scene_sync.drop_lods(mod_file, _one) if _one else []
+                if _oned:
+                    scene_lines.append(f"{len(_oned)} mesh(es) written with LOD0 only, shown at every distance "
+                                       "(Export LOD0 only is on)")
+                for _mi in sorted(_one):       # (the loaded model follows: its LOD records changed)
+                    if _mi < len(asset.meshes):
+                        scene_sync.refresh_mesh(asset, mod_file, _mi)
+                if _unch:                      # (untouched meshes stay 'unchanged' for the next export)
+                    scene_sync.resign(asset, mod_file, sorted(_one), _unch)
+            except Exception as e:
+                import traceback; traceback.print_exc()
+                self._rep.report({'WARNING'}, f"LODs after the first not removed ({e}). The changed meshes keep the "
+                                              "model's old LODs, which the game shows from a distance: untick "
+                                              "Export LOD0 only (export options) and export again")
+        # LOD0 to LOD3 for the meshes that are written with LODs (see scene_sync.standard_lods)
+        try:
+            _sk2 = scene_sync.parse_bytes(scene_sync._read_bytes(mod_file))
+            _four = {m.index for m in _sk2.meshes
+                     if (m.index in four or (m.name in scene_sync.new_mesh_lods
+                                             and (_all_lods or scene_sync.new_mesh_lods[m.name] - {0})))
+                     and not m.name.endswith(('_CLOTH_RENDER', '_CLOTH_SIM')) and m.index < len(asset.meshes)}
+            for _mi in sorted(_four):
+                _ln = scene_sync.standard_lods(mod_file, asset, _mi, compute_normals=context.scene.SWOMT.compute_normals_on_export)
+                if _ln:
+                    scene_lines.append(_ln)
+                    exported_meshes.add(_mi)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self._rep.report({'WARNING'}, f"LOD0 to LOD3 not written for every changed mesh ({e}): import the result and "
+                                          "look at its LODs in Model settings before using it")
         try:
             scene_sync.finish_created(asset, mod_file)
             scene_lines += scene_sync.refresh_changed(asset, mod_file, exported_meshes)
         except Exception as e:
             print(f"[AFoPMT] {e}")
+        for _mi in sorted({l.parent_mesh.index for _t, l in lod_fill}):
+            try:                               # (LODs made here: the bounds hold every LOD's vertices)
+                scene_sync.write_bounds(mod_file, _mi)
+            except Exception as e:
+                print(f"[AFoPMT] bounds: {e}")
         try:
             scene_sync.write_totals(mod_file, set(exported_meshes))
         except Exception as e:
@@ -5928,6 +5104,16 @@ class ExportAllLODs:
                 scene_lines.append(f"LOD switch values follow the new size of {len(_sw)} mesh(es)")
         except Exception as e:
             print(f"[AFoPMT] LOD switch values: {e}")
+        try:                                   # (the LOD map's count of LODs with a switch value)
+            scene_sync.write_lod_maps(mod_file, _sw_idx)
+        except Exception as e:
+            print(f"[AFoPMT] LOD map: {e}")
+        try:                                   # (the root bone: the slot with the most weight)
+            _rb = scene_sync.write_root_bones(mod_file, _sw_idx)
+            if _rb:
+                scene_lines.append(f"root bone follows the new weights of {len(_rb)} mesh(es)")
+        except Exception as e:
+            print(f"[AFoPMT] root bone: {e}")
         # Cluster data describes the geometry (and carries a copy of the skin weights the game
         # deforms with), so it is rebuilt for every mesh that was written. If that fails, or the
         # setting is off, those meshes are made plain LOD meshes instead (old behaviour).
@@ -5954,17 +5140,16 @@ class ExportAllLODs:
             idx = set(exported_meshes) | {m.index for m in asset.meshes
                                           if m.name in scene_sync.created_meshes(asset) or m.name in scene_sync.added_templates}
             done = False
-            if True:
-                try:
-                    rebuilt, plain = scene_sync.rebuild_cluster_data(mod_file, idx)
-                    done = True
-                    if rebuilt:
-                        scene_lines.append(f"cluster data rebuilt for {len(rebuilt)} mesh(es)")
-                    if plain:
-                        scene_lines.append(f"{len(plain)} mesh(es) written as plain LOD meshes")
-                except Exception as e:
-                    import traceback; traceback.print_exc()
-                    self._rep.report({'WARNING'}, f"Cluster data not rebuilt ({e}); writing plain LOD meshes instead")
+            try:
+                rebuilt, plain = scene_sync.rebuild_cluster_data(mod_file, idx)
+                done = True
+                if rebuilt:
+                    scene_lines.append(f"cluster data rebuilt for {len(rebuilt)} mesh(es)")
+                if plain:
+                    scene_lines.append(f"{len(plain)} mesh(es) written as plain LOD meshes")
+            except Exception as e:
+                import traceback; traceback.print_exc()
+                self._rep.report({'WARNING'}, f"Cluster data not rebuilt ({e}); writing plain LOD meshes instead")
             if not done:
                 plain = scene_sync.drop_cluster_data(mod_file, idx)
                 if plain:
@@ -5972,9 +5157,21 @@ class ExportAllLODs:
         except Exception as e:
             import traceback; traceback.print_exc()
             self._rep.report({'WARNING'}, f"Cluster data not updated: {e}")
+        try:                                   # (values set in Model settings)
+            from . import model_settings
+            scene_lines += model_settings.apply(mod_file, asset)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self._rep.report({'WARNING'}, f"Model settings not written: {e}")
         if scene_lines:
             print("[AFoPMT] " + " | ".join(scene_lines))
-            self._rep.report({'INFO'}, " | ".join(scene_lines)[:400])
+            # (a mesh that didn't go into the model, or a name put back, is not what the user asked for: a warning)
+            _warn = [l for l in scene_lines if ": not added - " in l or "keeps its name" in l]
+            _rest = [l for l in scene_lines if l not in _warn]
+            if _warn:
+                self._rep.report({'WARNING'}, " | ".join(_warn)[:400])
+            if _rest:
+                self._rep.report({'INFO'}, " | ".join(_rest)[:400])
 
         # Rewrite the paired .mcloth (if any) so the cloth vertex mapping matches this export
         try:
@@ -6001,6 +5198,8 @@ class ExportAllLODs:
         if renames:
             try:
                 scene_sync.write_renames(mod_file, renames)
+                from . import model_settings
+                model_settings.renamed(renames)
             except Exception as e:
                 import traceback; traceback.print_exc()
                 self._rep.report({'ERROR'}, f"Mesh rename not written: {e}")
@@ -6095,8 +5294,8 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
     link_graph: bpy.props.BoolProperty(
         name="Load its graph object", default=True,
         description="After importing, find the model's graph object and load it in the Graph Objects "
-                    "section, ready for Update (when no graph is loaded for this model already). Nothing "
-                    "is written until you press Update or export")
+                    "section, ready for Save (when no graph is loaded for this model already). Nothing "
+                    "is written until you press Save or export")
 
     def draw(self, context):
         self.layout.prop(self, "materials")
@@ -6107,6 +5306,7 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
             self.layout.label(text="Graph objects are off: none is linked", icon="NODETREE")
 
     def execute(self, context):
+        _tabs = _tabs_now()
         # LOD0 of every mesh comes in (a removed mesh as an empty object); the other LODs are the
         # tool's business: an export makes them from LOD0 where they have to follow
         if not os.path.isfile(self.filepath):
@@ -6154,8 +5354,31 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
                 import traceback
                 traceback.print_exc()
                 msg += f" | materials not built: {e}"
+        try:                                   # (Items, when that section is on: the items that use this graph object)
+            from . import item_ui as _iu
+            _iu.follow_graph(context)          # (usually done already, when the graph object was loaded)
+            _line = _iu.take_line()
+            if _line:
+                msg += " | " + _line
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] item entry not looked for: {e}")
+        try:                                   # (Model settings' fields, as part of this import's undo step)
+            from . import model_settings as _ms
+            _ms.fill(asset, bpy.path.abspath(self.filepath), force=True)
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] model settings not filled: {e}")
+        _keep_tab(_tabs)
         self.report({'INFO'}, msg[:400])
         return {'FINISHED'}
+
+
+def _graph_section_opened(sw, context):
+    """The Graph object section starts with its Look box folded every time it is opened (it is long)."""
+    if sw.sec_graph:
+        try:
+            context.scene.amt_graph.look_open = False
+        except Exception:                      # noqa: BLE001
+            pass
 
 
 def _anim_section_opened(props, context):
@@ -6189,20 +5412,29 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
     def poll(cls, context):
         return any(o.type == 'MESH' for o in context.scene.objects)
 
+    @staticmethod
+    def _group(layout, idname, title):
+        """A titled group of options, open: Blender's own sub-panel where the layout has one (the
+        file browser's side bar does), else a box with a heading."""
+        try:
+            got = layout.panel(idname, default_closed=False)
+            header, body = got
+            header.label(text=title)
+            return body                        # (None while the user has it folded)
+        except Exception:                      # noqa: BLE001
+            box = layout.box()
+            box.label(text=title)
+            return box
+
     def draw(self, context):
         SWOMT = context.scene.SWOMT
         layout = self.layout
         from . import features
+        # ---- what will happen, in a line or two
         if asset is None:
             layout.label(text="No model loaded: one is built from the scene.", icon="INFO")
         else:
             layout.label(text=f"Model: {asset.name}", icon="MESH_DATA")
-            if SWOMT.keep_original_names:
-                layout.label(text="Written as <name>_MOD; the original")
-                layout.label(text="keeps its name (More options)")
-            else:
-                layout.label(text="The file is replaced; what it replaces")
-                layout.label(text="is kept once as <name>.bak")
         if features.on("graph"):
             if graph_ui.has_links(context):
                 layout.label(text="Its graph object is updated too.", icon="NODETREE")
@@ -6216,31 +5448,62 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
                     layout.label(text="No graph object linked: only the .mmb is written.", icon="NODETREE")
         else:
             layout.label(text="Graph objects are off: only the .mmb is written.", icon="NODETREE")
-        layout.prop(SWOMT, "export_version")
-        head = layout.row()
-        head.prop(SWOMT, "export_more_open", text="More options",
-                  icon='TRIA_DOWN' if SWOMT.export_more_open else 'TRIA_RIGHT', emboss=False)
-        if not SWOMT.export_more_open:
-            return
-        box = layout.box()
-        box.prop(SWOMT, "keep_original_names")
-        box.prop(SWOMT, "compute_normals_on_export")
-        forced = _vert_count_changed()
-        for prop_name in ("export_normals", "export_weights", "export_uvs"):
-            prop_row = box.row()
-            prop_row.enabled = not forced
-            prop_row.prop(SWOMT, prop_name)
-            if forced:
-                prop_row.label(text="", icon='LOCKED')
-        box.prop(SWOMT, "export_vertex_colors")
-        box.prop(SWOMT, "export_unchanged")
-        if asset is not None and asset.bones:
-            box.prop(SWOMT, "pose_as_rest")
-        if asset and any(m.name.endswith('_CLOTH_RENDER') for m in asset.meshes):
-            box.prop(SWOMT, "cloth_donor_radius")
-            box.prop(SWOMT, "force_cloth_recook")
-        box.prop(SWOMT, "textures_to_dds")
-        box.prop(SWOMT, "texture_brightness")
+
+        def _opt(col, name, usable=True, **kw):    # (greyed where it can't do anything for this model)
+            r_ = col.row()
+            r_.enabled = bool(usable)
+            r_.prop(SWOMT, name, **kw)
+            return r_
+
+        # ---- Files: the format, and what happens to the files the export replaces
+        g = self._group(layout, "AMT_PT_export_files", "Files")
+        if g is not None:
+            col = g.column()
+            col.prop(SWOMT, "export_version")
+            col.prop(SWOMT, "keep_original_names")
+            _opt(col, "keep_bak", not SWOMT.keep_original_names)   # (_MOD files replace nothing: no .bak to keep)
+            if SWOMT.keep_original_names:
+                col.label(text="Written as <name>_MOD: originals untouched", icon="INFO")
+            elif SWOMT.keep_bak:
+                col.label(text="Replaced; the original kept once as .bak", icon="INFO")
+            else:
+                col.label(text="Overwritten: nothing kept of the original", icon="ERROR")
+        # ---- Geometry
+        g = self._group(layout, "AMT_PT_export_geometry", "Geometry")
+        if g is not None:
+            col = g.column()
+            col.prop(SWOMT, "export_lod0_only")
+            col.prop(SWOMT, "export_unchanged")
+            col.prop(SWOMT, "compute_normals_on_export")
+        # ---- Mesh data: what is taken from the scene
+        g = self._group(layout, "AMT_PT_export_data", "Mesh Data")
+        if g is not None:
+            col = g.column()
+            forced = _vert_count_changed()
+            _skin = asset is None or bool(asset.bones)
+            for prop_name in ("export_normals", "export_uvs", "export_vertex_colors", "export_weights"):
+                locked = forced and prop_name != "export_vertex_colors"
+                prop_row = _opt(col, prop_name, not locked and (prop_name != "export_weights" or _skin))
+                if locked:
+                    prop_row.label(text="", icon='LOCKED')
+        # ---- Armature
+        g = self._group(layout, "AMT_PT_export_armature", "Armature")
+        if g is not None:
+            _opt(g.column(), "pose_as_rest", asset is not None and asset.bones)
+        # ---- Cloth
+        g = self._group(layout, "AMT_PT_export_cloth", "Cloth")
+        if g is not None:
+            col = g.column()
+            _cloth = asset is not None and any(m.name.endswith('_CLOTH_RENDER') for m in asset.meshes)
+            _opt(col, "cloth_donor_radius", _cloth)
+            _opt(col, "force_cloth_recook", _cloth)
+        # ---- Textures (they go into the graph object: nothing to do with it off)
+        g = self._group(layout, "AMT_PT_export_textures", "Textures")
+        if g is not None:
+            col = g.column()
+            _tex = features.on("graph")
+            _opt(col, "textures_to_dds", _tex)
+            _opt(col, "texture_brightness", _tex)
 
     def invoke(self, context, event):
         from . import scene_sync
@@ -6318,6 +5581,7 @@ class DismissExportPreview(bpy.types.Operator):
     """Hide the export preview"""
     bl_idname = "object.afop_dismiss_preview"
     bl_label = "Dismiss Preview"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         _last_preview.clear()
@@ -6403,12 +5667,8 @@ def _journal_include(target):
 
 
 def _GP_out_root(target):
-    d = os.path.dirname(os.path.abspath(target))
-    while d and d != os.path.dirname(d):       # (the loose-file tree the model sits in: blue/, dlc1/...)
-        if os.path.basename(d).lower() in ("blue", "snowdrop", "dlc1", "dlc2", "dlc3", "rogue"):
-            return os.path.dirname(d)
-        d = os.path.dirname(d)
-    return None
+    from . import dest as _DEST                # (the loose-file tree the model sits in: blue/, dlc1/...)
+    return _DEST.game_root(os.path.dirname(os.path.abspath(target)))
 
 
 def _journal_exclude():
@@ -6486,7 +5746,7 @@ def _mod_name(path):
 
 def _apply_mod_names(t, context):
     """'Write new files as _MOD': every file the finished export replaced goes to <name>_MOD and gets its
-    original back; files it removed are put back; the .bak copies it made are removed. A file already
+    original back; a file it made new is named <name>_MOD; files it removed are put back; the .bak copies it made are removed. A file already
     named _MOD is the mod itself and keeps what was written. Runs inside the export's transaction, so
     an error puts everything back. -> {original path: _MOD path}."""
     sm = t.summary()
@@ -6510,6 +5770,11 @@ def _apply_mod_names(t, context):
     for p in sm["new"]:
         if p.lower().endswith(".bak"):
             os.remove(p)
+            continue
+        q = _mod_name(p)                       # (a file the export made under a new name is a mod's
+        if q != p and os.path.isfile(p):       # file too: it gets _MOD like the rest)
+            os.replace(p, q)
+            moved[p] = q
     sw = context.scene.SWOMT
     cur = _norm(sw.AssetPath)
     for p, q in moved.items():
@@ -6609,10 +5874,22 @@ def _export_transaction(op, context, target):
                     _moved = _apply_mod_names(t, context)
                     if _moved:
                         print("[AFoPMT] written as _MOD: " + ", ".join(os.path.basename(q) for q in _moved.values()))
+                        _names = [os.path.basename(q) for q in _moved.values()]
+                        real_report({'INFO'}, "Written as _MOD, the originals untouched: " + ", ".join(_names[:4])
+                                    + (f" (+{len(_names) - 4} more)" if len(_names) > 4 else "")
+                                    + ". The game loads a file under its original name: take _MOD off the "
+                                    "name when the file goes into the mod (or untick 'Write new files as _MOD')")
                 except Exception as e:         # noqa: BLE001
                     import traceback
                     traceback.print_exc()
                     why = f"the _MOD files couldn't be written ({e})"
+            if r == {'FINISHED'} and why is None and not sw.keep_original_names and not sw.keep_bak:
+                for _p in t.summary()["new"]:  # ('Keep the overwritten file as .bak' is off: the copies
+                    if _p.lower().endswith(".bak"):   # this export made of what it replaced go - a .bak
+                        try:                          # from before it stays)
+                            os.remove(_p)
+                        except OSError as e:
+                            print(f"[AFoPMT] {e}")
             if r == {'FINISHED'} and why is None:
                 if not target_was and not bak_was and os.path.isfile(target + ".bak"):
                     try:                       # (a new file replaces nothing: no .bak of the export's own
@@ -6821,7 +6098,7 @@ class SWOMTPanel(bpy.types.Panel):
             row.prop(bpy.context.window_manager, "amt_feat_" + feature, text="")
         waiting = needs_model and asset is None
         head = row.row()
-        head.active = on and not waiting
+        head.active = not (on and waiting)     # (switched off isn't greyed: it can be ticked)
         is_open = getattr(settings, prop) and on and not waiting
         if on and not waiting:
             head.prop(settings, prop, text="", icon='TRIA_DOWN' if is_open else 'TRIA_RIGHT', emboss=False)
@@ -6838,9 +6115,9 @@ class SWOMTPanel(bpy.types.Panel):
         box = layout.box()
         if asset is None:
             box.label(text="No model loaded", icon="MESH_DATA")
+            box.label(text="Import: File > Import > AFoP Model (.mmb)")
             if any(o.type == 'MESH' for o in context.scene.objects):
-                ex = box.row()
-                ex.operator(ExportAFoPModel.bl_idname, text="Export the Scene as a Model (.mmb)...", icon="EXPORT")
+                box.label(text="Export the scene as a new model: File > Export")
                 _draw_check(box, context)
         else:
             box.label(text=f"Model: {asset.name}", icon="MESH_DATA")
@@ -6851,37 +6128,24 @@ class SWOMTPanel(bpy.types.Panel):
             if _src and _real_of_bak(_src) != _src:
                 box.label(text=f"Opened from its backup: Export writes {os.path.basename(_real_of_bak(_src))}",
                           icon="FILE_BACKUP")
-            ex = box.row()
-            ex.scale_y = 1.3
-            ex.operator(ExportAFoPModel.bl_idname, text="Export Model (.mmb)...", icon="EXPORT")
-            box.label(text="Writes the scene over the model; the first original is kept as .bak.")
             _draw_check(box, context)
             if _vert_count_changed():
                 box.label(text="Vertex counts changed: transfer weights from the original mesh", icon='INFO')
         # loading a model: a file, or straight from the game
         try:
             from . import game_ui
-            game_ui.draw_load(box, context)
+            game_ui.draw_game(box, context)
         except Exception as e:
             box.label(text=f"Game files: {e}"[:120], icon="ERROR")
 
-        # ---- graph objects ---------------------------------------------------------------------------
-        sec = SWOMTPanel._section(layout, SWOMT, "sec_graph", "Graph object (.mgraphobject)", "NODETREE",
-                                  feature="graph", note=_graph_note(context))
+        # ---- model settings (always there: no tickbox) ---------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_model", "Model settings", "PREFERENCES")
         if sec is not None:
             try:
-                graph_ui.draw_graph_section(sec, context)
+                from . import model_settings
+                model_settings.draw(sec, context, asset, bpy.path.abspath(SWOMT.AssetPath) if SWOMT.AssetPath else "")
             except Exception as e:
-                sec.label(text=f"Graph section: {e}"[:120], icon="ERROR")
-
-        # ---- animations ------------------------------------------------------------------------------
-        sec = SWOMTPanel._section(layout, SWOMT, "sec_anim", "Animations (.anim)", "ACTION", feature="anim", needs_model=True)
-        if sec is not None:
-            try:
-                from . import anim_io
-                anim_io.draw_anim_section(sec, context)
-            except Exception as e:
-                sec.label(text=f"Animations: {e}"[:120], icon="ERROR")
+                sec.label(text=f"Model settings: {e}"[:120], icon="ERROR")
 
         # ---- materials -------------------------------------------------------------------------------
         sec = SWOMTPanel._section(layout, SWOMT, "sec_materials", "Materials and textures", "MATERIAL")
@@ -6892,14 +6156,32 @@ class SWOMTPanel(bpy.types.Panel):
             except Exception as e:
                 sec.label(text=f"Materials: {e}"[:120], icon="ERROR")
 
-        # ---- mesh and skeleton tools -----------------------------------------------------------------
-        sec = SWOMTPanel._section(layout, SWOMT, "sec_tools", "Mesh and skeleton tools", "TOOL_SETTINGS", feature="tools")
+        # ---- graph objects ---------------------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_graph", "Graph object (.mgraphobject)", "NODETREE",
+                                  feature="graph", note=_graph_note(context))
         if sec is not None:
-            row = sec.row(align=True)
-            row.operator("object.compute_normals", text="Compute Normals", icon="NORMALS_FACE")
-            row.operator("object.clear_custom_normals", text="Clear Normals", icon="REMOVE")
-            if asset is not None and asset.bones:
-                sec.operator("object.merge_skeletons", text="Add bones from another .mmb...", icon="BONE_DATA")
+            try:
+                graph_ui.draw_graph_section(sec, context)
+            except Exception as e:
+                sec.label(text=f"Graph section: {e}"[:120], icon="ERROR")
+
+        # ---- item graph objects ----------------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_items", "Items (.blueitemtype)", "OUTLINER_OB_GROUP_INSTANCE", feature="items")
+        if sec is not None:
+            try:
+                from . import item_ui
+                item_ui.draw_item_section(sec, context)
+            except Exception as e:
+                sec.label(text=f"Item section: {e}"[:120], icon="ERROR")
+
+        # ---- animations ------------------------------------------------------------------------------
+        sec = SWOMTPanel._section(layout, SWOMT, "sec_anim", "Animations (.anim)", "ACTION", feature="anim", needs_model=True)
+        if sec is not None:
+            try:
+                from . import anim_io
+                anim_io.draw_anim_section(sec, context)
+            except Exception as e:
+                sec.label(text=f"Animations: {e}"[:120], icon="ERROR")
 
         # ---- dangle physics --------------------------------------------------------------------------
         sec = SWOMTPanel._section(layout, SWOMT, "sec_physics", "Dangle physics (.mreflex, experimental)", "PHYSICS",
@@ -6910,27 +6192,6 @@ class SWOMTPanel(bpy.types.Panel):
                 extras_ui.draw_physics(sec, context)
             except Exception as e:
                 sec.label(text=f"Dangle physics: {e}"[:120], icon="ERROR")
-
-        # ---- game config: force LOD0 -----------------------------------------------------------------
-        sec = SWOMTPanel._section(layout, SWOMT, "sec_config", "Game config (force LOD0)", "PREFERENCES",
-                                  feature="config", needs_model=True)
-        if sec is not None:
-            if asset is None:
-                sec.label(text="Import a model first.", icon="INFO")
-            else:
-                force_row = sec.row(align=True)
-                cfg_selected = bool(SWOMT.force_lod0_cfg_path.strip())
-                btn_text = "Update lod_presets.cfg" if cfg_selected else "Generate lod_presets.cfg"
-                force_row.operator("object.force_lod0", text=btn_text, icon='FILE_NEW')
-                force_row.operator("object.browse_lod_presets_cfg", text="", icon='FILEBROWSER')
-                if cfg_selected:
-                    force_row.operator("object.clear_lod_presets_cfg", text="", icon='REMOVE')
-                if SWOMT.force_lod0_output_path:
-                    if cfg_selected:
-                        sec.label(text="Updated: " + SWOMT.force_lod0_output_path, icon='INFO')
-                    else:
-                        sec.label(text="Place the generated file at:", icon='INFO')
-                        sec.label(text=r"...\AFOP\rogue\modules\core\graphobject\lod_presets.cfg")
 
         # ---- the add-on ------------------------------------------------------------------------------
         _draw_updates(layout)
@@ -7309,27 +6570,16 @@ except Exception as _graph_err:  # (files missing after an update: fetched on th
 # (one way in and one way out: File > Import / Export > AFoP Model. The older load / import-LOD /
 # export-LOD operators are not registered)
 classes=[SWOMTSettings,
-         BrowseLodPresetsCfg,
-         ClearLodPresetsCfg,
          ComputeNormals,
          ClearNormals,
-         ForceLOD0,
-         RemapMeshBone,
-         AddMeshBone,
          MergeSkeletons,
          MergeSkeletonsPickBones,
-         AddBonesFromVertexGroups,
          CheckForUpdates,
          ApplyUpdate,
          RestorePreviousVersion,
          FinishUnfinishedExport, DismissExportPreview,
          SWOMTPanel,
-         GenerateLODs,
-         ScaleUVs,
-         RenameMesh,
-         ExportPosedBoneMatrices,
-         RemoveMesh,
-         RevertMesh]
+         ExportPosedBoneMatrices]
 
 # Cloth: upstream's newer .mcloth code (cloth_export.py) in place of the older functions above
 def _sim_free_slot_flags(orig_vc, sim_name=None):
@@ -7360,6 +6610,8 @@ def register():
     except Exception as e:
         print(f"[AFoPMT] declaration-driven vertex code not installed: {e}")
     graph_ui.register()
+    from . import item_ui
+    item_ui.register()
     try:
         from . import extras_ui
         extras_ui.register()
@@ -7374,6 +6626,8 @@ def register():
     try:
         from . import features
         features.register()
+        from . import model_settings
+        model_settings.register()
     except Exception as e:
         print(f"[AFoPMT] section tickboxes not available: {e}")
     try:
@@ -7383,6 +6637,9 @@ def register():
         print(f"[AFoPMT] Check for Game not available: {e}")
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
+    for _h in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _on_undo not in _h:
+            _h.append(_on_undo)
     # Note any missing file (no downloads), then check for a newer release only if Blender may go online
     _check_data_files()
     if _updater is not None and _updater.online_allowed():
@@ -7394,6 +6651,8 @@ def unregister():
     try:
         from . import features
         features.unregister()
+        from . import model_settings
+        model_settings.unregister()
     except Exception:                          # noqa: BLE001
         pass
     try:
@@ -7421,8 +6680,16 @@ def unregister():
     except Exception as e:
         print(f"[AFoPMT] {e}")
     graph_ui.unregister()
+    try:
+        from . import item_ui
+        item_ui.unregister()
+    except Exception:                          # noqa: BLE001
+        pass
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
+    for _h in (bpy.app.handlers.undo_post, bpy.app.handlers.redo_post):
+        if _on_undo in _h:
+            _h.remove(_on_undo)
     if hasattr(bpy.types.Scene, "SWOMT"):      # (the scene property goes before its property group)
         del bpy.types.Scene.SWOMT
     for c in reversed(classes):

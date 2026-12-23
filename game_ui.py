@@ -579,6 +579,7 @@ class AMTGameImport(bpy.types.Operator):
     """Pull this model from the game into your folder of loose game files (with its cloth file and its graph objects) and import it, with its materials and textures"""
     bl_idname = "amt.game_import"
     bl_label = "Import From Game"
+    bl_options = {'REGISTER', 'UNDO'}
 
     name: bpy.props.StringProperty()
     source: bpy.props.StringProperty(description="A graph object or compound node to take the materials from")
@@ -686,7 +687,7 @@ def _apply_search(gs):
     text = gs.search.strip()
     if not text or not GP.ready() or building():
         return
-    ext = {"MMB": ".mmb", "GRAPH": ".mgraphobject", "COMPOUND": ".mcompoundnode", "ANIM": ".anim", "ANY": None}[gs.kind]
+    ext = {"MMB": ".mmb", "GRAPH": ".mgraphobject", "COMPOUND": ".mcompoundnode", "ANIM": ".anim", "ITEM": ".blueitemtype", "ANY": None}[gs.kind]
     found = GP.search(text, ext, MAX_RESULTS + 1)
     gs.more = len(found) > MAX_RESULTS
     for n in found[:MAX_RESULTS]:
@@ -726,6 +727,7 @@ class AMTGameSettings(bpy.types.PropertyGroup):
         ("GRAPH", "Graph objects", "Graph objects (.mgraphobject): choose one to see the models it draws"),
         ("COMPOUND", "Compound nodes", "Compound nodes (.mcompoundnode), where many props are drawn: choose one to see its models"),
         ("ANIM", "Animations", "Animations (.anim): Import puts one on the selected armature (import its model first)"),
+        ("ITEM", "Items", "Items (.blueitemtype): Open shows the graph objects one shows, in the Items section"),
         ("ANY", "Any file", "Every game file")])
     results: bpy.props.CollectionProperty(type=AMTGameResult)
     result_index: bpy.props.IntProperty()
@@ -784,6 +786,8 @@ class AMT_UL_game(bpy.types.UIList):
             sub.operator("amt.game_import", text="Import", icon="IMPORT").name = item.name
         elif low.endswith(".anim"):
             sub.operator("amt.game_import_anim", text="Import", icon="IMPORT").name = item.name
+        elif low.endswith(".blueitemtype"):
+            sub.operator("amt.item_open_game", text="Open", icon="FORWARD").name = item.name
         else:
             sub.operator("amt.game_pull", text="Pull", icon="IMPORT").name = item.name
 
@@ -807,15 +811,6 @@ def bar_text(state, lead=""):
 
 def _short(p, n=46):
     return p if len(p) <= n else "..." + p[-(n - 3):]
-
-
-def draw_load(lay, context):
-    """The ways to load a model, in the panel's top box: a file on disk, or a model straight from
-    the game (search, then Import)."""
-    r = lay.row(align=True)
-    r.scale_y = 1.2
-    r.operator("import_scene.afop_mmb", text="Import a Model File (.mmb)", icon="FILEBROWSER")
-    draw_game(lay, context)
 
 
 def draw_game(lay, context):

@@ -21,6 +21,28 @@ _BAD_CHARS = re.compile(r'[<>:"|?*\x00-\x1f]')
 _DEVICES = {"CON", "PRN", "AUX", "NUL"} | {"COM%d" % i for i in range(1, 10)} | {"LPT%d" % i for i in range(1, 10)}
 
 
+GAME_TOPS = ("blue", "snowdrop", "dlc1", "dlc2", "dlc3", "rogue")     # (the folders the game's paths start with)
+
+
+def game_path(path):
+    """The path the game loads a file by ('blue/...'), from where it sits on disk: from its top
+    folder (one of GAME_TOPS) down. None when the file isn't under one."""
+    parts = os.path.abspath(path).replace("\\", "/").split("/")
+    for i in range(len(parts) - 1, -1, -1):
+        if parts[i].lower() in GAME_TOPS:
+            return "/".join(parts[i:])
+    return None
+
+
+def game_root(path):
+    """The folder of loose game files a file sits in (the one that holds blue/, dlc1/...), or None."""
+    rel = game_path(path)
+    if not rel:
+        return None
+    full = os.path.abspath(path).replace("\\", "/")
+    return os.path.normpath(full[:len(full) - len(rel)].rstrip("/") or "/")
+
+
 class BadPath(ValueError):
     """A game path that can't be written as a file under the game folder."""
 

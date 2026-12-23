@@ -131,16 +131,6 @@ def loose_texture_to_dds(data):
     return bytes(out)
 
 
-def dds_is_opaque(path):
-    """True for a .dds this tool marked opaque (see loose_texture_to_dds)."""
-    try:
-        with open(path, "rb") as fh:
-            head = fh.read(148)
-    except OSError:
-        return False
-    return (len(head) == 148 and head[:4] == b"DDS " and head[84:88] == b"DX10"
-            and struct.unpack_from("<I", head, 128)[0] in _BC1 and struct.unpack_from("<I", head, 144)[0] & 7 == 3)
-
 
 def texture_cache_dir():
     base = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else os.path.join(os.path.expanduser("~"), ".cache", "afop_mesh_tool")
@@ -2222,24 +2212,6 @@ class AMTBansheeApply(bpy.types.Operator):
         return {'FINISHED'}
 
 
-class AMTBansheeRemove(bpy.types.Operator):
-    """Put the banshee materials back as they were imported"""
-    bl_idname = "amt.banshee_remove"
-    bl_label = "Remove Banshee Pattern"
-    bl_options = {'REGISTER', 'UNDO'}
-
-    @classmethod
-    def poll(cls, context):
-        return is_banshee()
-
-    def execute(self, context):
-        n = remove_patterns()
-        if not n:
-            self.report({'WARNING'}, "No applied banshee pattern found")
-            return {'CANCELLED'}
-        self.report({'INFO'}, f"Original pattern restored on {n} material(s)")
-        return {'FINISHED'}
-
 
 # ---- dangle physics (.mreflex) ----------------------------------------------------------------------
 class AMTReflexNode(bpy.types.PropertyGroup):
@@ -2270,7 +2242,6 @@ class AMTExtras(bpy.types.PropertyGroup):
     reflex_status: bpy.props.StringProperty()
     reflex_nodes: bpy.props.CollectionProperty(type=AMTReflexNode)
     reflex_index: bpy.props.IntProperty()
-    reflex_open: bpy.props.BoolProperty(name="Dangle Physics", default=False)
 
 
 def _weighted_bones(asset, mmb_path):
@@ -2355,6 +2326,7 @@ class AMTReflexOpen(bpy.types.Operator):
     """Pick the .mreflex (dangle bone physics) that goes with the loaded model"""
     bl_idname = "amt.reflex_open"
     bl_label = "Select .mreflex"
+    bl_options = {'REGISTER', 'UNDO'}
 
     filepath: bpy.props.StringProperty(subtype="FILE_PATH")
     filter_glob: bpy.props.StringProperty(default="*.mreflex;*.mreflex.bak", options={'HIDDEN'})
@@ -2377,6 +2349,7 @@ class AMTReflexReload(bpy.types.Operator):
     """Throw away the edits and read the .mreflex again"""
     bl_idname = "amt.reflex_reload"
     bl_label = "Reload"
+    bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         load_reflex(context, context.scene.amt_extras.reflex_path)
@@ -2521,7 +2494,7 @@ def draw_physics(layout, context):
 
 
 
-classes = (AMTReflexNode, AMTExtras, AMTAutoMaterials, AMTImportMaterials, AMTBansheeApply, AMTBansheeRemove,
+classes = (AMTReflexNode, AMTExtras, AMTAutoMaterials, AMTImportMaterials, AMTBansheeApply, 
            AMTReflexOpen, AMTReflexReload, AMTReflexSave, AMT_UL_reflex)
 
 

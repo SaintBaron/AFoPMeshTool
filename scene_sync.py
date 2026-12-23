@@ -377,6 +377,9 @@ def new_objects(asset):
     known = set()
     for m in asset.meshes:
         known |= lod_object_names(m)
+        # (LOD objects made by hand for one of the model's meshes - also past the LODs it has in the
+        # file - are that mesh's LODs, not a new mesh: see standard_lods)
+        known |= {f"{m.name}_LOD{li}" for li in range(1, 10)}
     groups = {}
     for o in _model_objects(asset):
         if o.name in known or o.name.endswith(CLOTH_SUFFIXES) or o.get("amt_ignore"):
@@ -391,6 +394,32 @@ def new_objects(asset):
 
 
 MESH_KEY = "amt_mesh"            # on an object read from the model: the mesh it was read from
+
+
+def restore_cloth_names(asset):
+    """A cloth mesh keeps its name (the cloth file and the game find it by it, and by its _CLOTH_RENDER
+    or _CLOTH_SIM ending). When its object was renamed in the scene and nothing is left under the
+    mesh's own names, the object is given its name back, rather than the cloth mesh being taken for
+    deleted and the object for a new mesh. -> [lines to warn with]."""
+    bpy = _bpy()
+    by_name = {m.name: m for m in asset.meshes}
+    lines = []
+    for o in _model_objects(asset):
+        src = o.get(MESH_KEY)
+        m = by_name.get(src) if src else None
+        if m is None or not m.lods or not m.name.endswith(CLOTH_SUFFIXES) or o.get("amt_ignore"):
+            continue
+        own = lod_object_names(m)
+        if o.name in own or any(bpy.data.objects.get(n) is not None for n in own):
+            continue                           # (it has its name, or its own object is still there: this is a copy)
+        was = o.name
+        want = m.lods[0].blender_obj_name or f"{m.name}_LOD0"
+        o.name = want
+        if o.name != want:                     # (Blender gave it another name: something else holds this one)
+            continue
+        lines.append(f"cloth mesh '{m.name}' keeps its name: object '{was}' was named back to '{want}' "
+                     "(a cloth mesh can't be renamed - its cloth file and the game find it by this name)")
+    return lines
 
 
 def take_scene_renames(asset):
@@ -652,11 +681,50 @@ def export_armature(asset, obj=None):
 _auto_groups = []      # (object, vertex group) added for an export, removed when it ends
 
 
+def mesh_of_object(obj, asset):
+    """The model's mesh an object is a LOD of (by the name the exporter looks for), or None."""
+    import re
+    base = re.sub(r"\.\d{3}$", "", obj.name)
+    for m in getattr(asset, "meshes", None) or []:
+        for li, lod in enumerate(m.lods):
+            if obj.name == (getattr(lod, "blender_obj_name", None) or f"{m.name}_LOD{li}"):
+                return m
+    for m in getattr(asset, "meshes", None) or []:
+        if re.fullmatch(re.escape(m.name) + r"_LOD\d+", base):
+            return m
+    return None
+
+
+def pin_bone(obj, asset):
+    """The bone a vertex with no bone weight is weighted to: the object's parent bone, else the bone
+    that carries most of the object's weight, else the skeleton's first - and always one the mesh
+    has a slot for when it has slots at all (a weight on a bone without a slot isn't written, and
+    the export stopped with 'no bone weights')."""
+    names = [b.name for b in asset.bones]
+    m = mesh_of_object(obj, asset)
+    slots = [names[i] for i in (m.mesh_bones.keys() if m is not None and getattr(m, "mesh_bones", None) else []) if i < len(names)]
+    allowed = set(slots) if slots else set(names)
+    if obj.parent_type == 'BONE' and obj.parent_bone in allowed:
+        return obj.parent_bone
+    gname = {g.index: g.name for g in obj.vertex_groups}
+    tot = {}
+    for v in obj.data.vertices:
+        for g in v.groups:
+            n = gname.get(g.group)
+            if g.weight > 0 and n in allowed:
+                tot[n] = tot.get(n, 0.0) + g.weight
+    if tot:
+        return max(sorted(tot), key=lambda n: tot[n])
+    if names[0] in allowed:
+        return names[0]
+    return slots[0]
+
+
 def to_export_space(obj, asset):
     """Puts an object's (export copy of its) mesh into the model's space before it is written: an
     object as the importer placed it is unchanged; one moved, or made in Blender's world, lands
-    where it is in the scene. Vertices with no bone weight are weighted to the bone the object hangs
-    from (its parent bone, else the skeleton's first bone) - a static object needs no rigging."""
+    where it is in the scene. Vertices with no bone weight are weighted to one bone (pin_bone) - a
+    static object needs no rigging."""
     arm = export_armature(asset, obj)
     _to_armature_space(obj, arm)
     me = obj.data
@@ -672,11 +740,20 @@ def to_export_space(obj, asset):
                 buf = [0.0] * (2 * n)
                 src.data.foreach_get("uv", buf)
                 dst.data.foreach_set("uv", buf)
-    unweighted = [v.index for v in me.vertices if not any(g.weight > 0 for g in v.groups)]
-    if not unweighted or asset is None or not asset.bones:
+    if asset is None or not asset.bones:
         return
     names = {b.name for b in asset.bones}
-    bone = obj.parent_bone if obj.parent_type == 'BONE' and obj.parent_bone in names else asset.bones[0].name
+    # (a weight only counts on a group that names a bone: a vertex in a mask or selection group and
+    # nothing else has no bone weight, and used to stop the export. When no group names a bone the
+    # groups are numbered slots - the exporter's fallback - and any weight counts, as before.)
+    bone_groups = {g.index for g in obj.vertex_groups if g.name in names}
+    if bone_groups:
+        unweighted = [v.index for v in me.vertices if not any(g.weight > 0 and g.group in bone_groups for g in v.groups)]
+    else:
+        unweighted = [v.index for v in me.vertices if not any(g.weight > 0 for g in v.groups)]
+    if not unweighted:
+        return
+    bone = pin_bone(obj, asset)
     vg = obj.vertex_groups.get(bone)
     if vg is None:
         vg = obj.vertex_groups.new(name=bone)
@@ -748,7 +825,8 @@ def add_new_meshes(context, mod_file, operator=None):
                 and not (parent.zeroed_out_in_session or parent.zeroed_out_in_mmb):
             ti = parent.index                   # a second material's mesh: copied from its own mesh
         if ti is None:
-            lines.append(f"{lod0.name}: not added - the model has no mesh to base a new one on")
+            lines.append(f"{lod0.name}: not added - the model has no mesh to base a new one on (its meshes are all "
+                         "cloth meshes, or removed). This object is in no exported file")
             continue
         T = asset.meshes[ti]
         name = mesh_name_for(base, [m.name for m in asset.meshes])
@@ -779,12 +857,15 @@ def add_new_meshes(context, mod_file, operator=None):
                         src.data.uv_layers.new(name="UVMap")
                         lines.append(f"{lod0.name}: has no UV map - written with empty UVs")
                     nm.lods[li].blender_obj_name = src.name
+            new_mesh_lods[name] = set(lods)
             o0 = bpy.data.objects.get(f"{name}_LOD0") or lods.get(min(lods))
             d0 = next((d for o, d in restore if o is o0), o0.data)
             for li in range(len(nm.lods)):
                 if li in lods:
                     continue
-                tmp = make_lod_object(o0, d0, f"{name}_LOD{li}", li)   # LODs the scene doesn't have
+                # LODs the scene doesn't have (not reduced when the export drops them again: one LOD)
+                tmp = make_lod_object(o0, d0, f"{name}_LOD{li}", li, lod_ratio(nm, li),
+                                      reduce=not (LOD0_ONLY[0] and set(lods) == {0} and not name.endswith(CLOTH_SUFFIXES)))
                 made.append(tmp)
                 was = tmp.data
                 BME._triangulate_object(tmp, compute_normals=sw.compute_normals_on_export)
@@ -1006,9 +1087,107 @@ def unsplit(handle):
 _LAYOUT_16_12 = bytes.fromhex("0b000000" "0e000200" "0f000300" "3d000480" "3d000580" "13000780")
 
 
-def _lod_map(lod_count):
-    n = [min(i, max(lod_count, 1) - 1) for i in range(8)]
+def _lod_map(lod_count, with_switch=None):
+    """The 4 bytes before a mesh's LOD records: 8 half-bytes. The first seven say which LOD each of
+    seven levels uses (the level's own, or the last the mesh has). The eighth is how many of the
+    mesh's LODs have a switch value, 15 for none (v12+; every mesh of the 129 models checked with
+    amt_mmb_coverage, Dec 2026). with_switch None: as a mesh whose every LOD after the first has one."""
+    nl = max(lod_count, 1)
+    n = [min(i, nl - 1) for i in range(8)]
+    if with_switch is not None:
+        n[7] = with_switch if with_switch else 15
     return bytes(n[i] | (n[i + 1] << 4) for i in range(0, 8, 2))
+
+
+def write_root_bones(path, mesh_indices=None, force=False, fill_none=False):
+    """A skinned mesh's root bone made what the game's files hold: the bone slot that carries the most
+    weight over its first LOD (270 of the 270 skinned meshes that have one, in the 129 models checked
+    with amt_mmb_coverage, Dec 2026; the rest hold 65535, none, and keep it). It is a slot of the
+    mesh, not a bone of the skeleton - as each cluster's primary bone is. Over the whole game the
+    rule holds for all but 17 of some 7,000 skinned meshes (six of those hold the slot less 256), so
+    a root bone that is still a slot carrying weight is left as it is: it is only replaced when it
+    names no slot or a slot with no weight (a mesh skinned afresh, or moved to another model's file),
+    or with force (a version that had none). mesh_indices None: every mesh. v13 (1 byte) and v15+
+    (2 bytes). -> names of the meshes changed."""
+    P = _pkg()
+    data = bytearray(_read_bytes(path))
+    with contextlib.redirect_stdout(io.StringIO()):
+        sk = parse_bytes(data)
+    if sk.version not in (13, 15, 16, 17):
+        return []
+    w = 1 if sk.version == 13 else 2
+    merged = P.get_merged_mmb(path)
+    changed = []
+    for m in sk.meshes:
+        if (mesh_indices is not None and m.index not in mesh_indices) or not m.mesh_bones or not m.lods or not m.lods[0].vertex_count:
+            continue
+        at = m.lods[0].start_offset - 6 - w        # (root, LOD info byte, LOD count, 4-byte map, then the records)
+        old = int.from_bytes(data[at:at + w], "little")
+        if old == (1 << (8 * w)) - 1 and not fill_none:
+            continue                             # (fill_none: a version whose every skinned mesh has one)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                raw = m.extract_mesh_file(merged)
+                W = m.lods[0].get_bone_weights(raw)
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] root bone of {m.name}: {e}")
+            continue
+        tot = {}
+        for iw in W or ():
+            for slot, wt in iw.items():
+                tot[slot] = tot.get(slot, 0.0) + wt
+        if not tot:
+            continue
+        best = max(tot.values())
+        top = min(sl for sl, v in tot.items() if v >= best * (1 - 1e-9))
+        if not force and old < len(m.mesh_bones) and tot.get(old, 0.0) > 0:
+            continue
+        if top != old and 0 <= top < len(m.mesh_bones) and top < (1 << (8 * w)) - 1:
+            data[at:at + w] = int(top).to_bytes(w, "little")
+            changed.append(m.name)
+    if changed:
+        with open(path, "wb") as fh:
+            fh.write(data)
+    return changed
+
+
+def write_lod_maps(path, mesh_indices):
+    """Keeps the LOD map of the given meshes in step with their LODs and switch values, changing as
+    little as it can. The game's files (75,303 models, Dec 2026) hold more than one form:
+      - the seven levels are usually each level's own LOD, but 627 meshes point levels elsewhere
+        (two levels on the first LOD, say): what a mesh has is kept while it still fits its LODs;
+      - the eighth half-byte is 15 for no switch values or their count, or - an older form - simply
+        the last LOD: the older form is kept where a mesh has it.
+    v12+ only (a v11 mesh's map has no count). -> names of the meshes changed."""
+    data = bytearray(_read_bytes(path))
+    with contextlib.redirect_stdout(io.StringIO()):
+        sk = parse_bytes(data)
+    if sk.version < 12:
+        return []
+    changed = []
+    for m in sk.meshes:
+        if m.index not in mesh_indices or not m.lods:
+            continue
+        at = m.lods[0].start_offset - 4
+        n = sum(1 for l in m.lods if unpack("<f", data[_switch_at(sk, l):_switch_at(sk, l) + 4])[0] > 0)
+        old = bytes(data[at:at + 4])
+        have = [(old[i // 2] >> (4 * (i % 2))) & 15 for i in range(8)]
+        last = len(m.lods) - 1
+        nib = [min(i, last) for i in range(7)]
+        if max(have[:7]) == last and all(a <= b for a, b in zip(have, have[1:7])):
+            nib = have[:7]                         # (the mesh's own levels: they still fit its LODs)
+        eighth = n if n else 15
+        if have[7] == min(7, last) and have[7] != 15:
+            eighth = have[7]                       # (the older form: the last LOD)
+        nib.append(eighth)
+        want = bytes(nib[i] | (nib[i + 1] << 4) for i in range(0, 8, 2))
+        if old != want:
+            data[at:at + 4] = want
+            changed.append(m.name)
+    if changed:
+        with open(path, "wb") as fh:
+            fh.write(data)
+    return changed
 
 
 def _mat16(m):
@@ -1076,11 +1255,17 @@ def build_base(mesh_name, bones, slots, version=16):
 
 
 def _tail_fields(data, sk, mesh):
-    """File offsets of a mesh header's 'most influences' word and its four totals words (v12-v17),
+    """File offsets of a mesh header's 'most influences' word and its four totals words (v11-v17),
     or None."""
     v = sk.version
-    if v not in (12, 13, 14, 15, 16, 17) or not mesh.lods:
+    if v not in (11, 12, 13, 14, 15, 16, 17) or not mesh.lods:
         return None
+    if v == 11:                                 # (40-byte LOD records, then 8 bytes: a word, the most influences)
+        o = mesh.lods[-1].start_offset + 40
+        infl = o + 4
+        o += 8
+        uvc = data[o]; o += 1 + 4 * uvc
+        return infl, o + 4                      # (the strides, then the totals)
     o = mesh.lods[-1].start_offset + 36 + (28 if mesh.lod_info_type == 2 else 0)
     uvc = data[o]; o += 1 + 4 * uvc
     if v in (16, 17):
@@ -1110,6 +1295,17 @@ def write_stats(path, mesh_index):
         most = 1
         for l in m.lods:
             if l.vertex_count and m.mesh_bones:
+                # (the game counts a lane that has a weight OR still names a bone - a weight that
+                # rounded to 0 when packed keeps its bone: exact on 4,330 of its 4,335 skinned meshes)
+                lanes = None
+                try:
+                    from . import decl_io
+                    lanes = decl_io.most_influences(l, raw)
+                except Exception:              # noqa: BLE001
+                    lanes = None
+                if lanes is not None:
+                    most = max(most, lanes)
+                    continue
                 for iw in l.get_bone_weights(raw):
                     most = max(most, sum(1 for w in iw.values() if w > 0))
         dens = _uv_density(m, raw)
@@ -1380,12 +1576,17 @@ def write_totals(path, mesh_indices=None):
     return fixed
 
 
+UV_EDGE_MIN = 0.001        # a triangle with a UV edge this short or shorter isn't measured
+
+
 def _uv_density(m, raw):
-    """Per UV set, the header's float: the area-weighted RMS over LOD0's triangles of the larger of
-    |dP/du| and |dP/dv| (world units per UV unit along each UV axis). On the game's files
-    (amt_mmb_fields_scan, Dec 2026) this is exact on small meshes (94% of meshes under 10 triangles
-    within 0.1%) and drifts on large ones (median 0.7% at 1,000+ triangles): the game's exact rule
-    isn't known yet. 0.0 where a set can't be measured."""
+    """Per UV set, the header's float: world units per UV unit. For each of LOD0's triangles, the
+    largest of its three edges' (length in the world / length in UV space); a triangle with a UV
+    edge of 0.001 or less is left out; then the area-weighted RMS over the rest. Found against the
+    game's files in Dec 2026 (amt_mmb_coverage): within 0.1% on 76% of UV sets and within 1% on 98%
+    (what is left is the rounding of the stored UVs moving an edge across the 0.001 line), where the
+    measure used before - the larger of |dP/du| and |dP/dv| - reached 22% and 58%. 0.0 where a set
+    can't be measured (the game writes 1 there: the caller keeps what the file has)."""
     out = []
     l = m.lods[0]
     if not l.vertex_count:
@@ -1397,19 +1598,26 @@ def _uv_density(m, raw):
             UV = l.get_uvs(raw, ui)
             num = den = 0.0
             for a, b, c in T:
-                e1 = [P[b][i] - P[a][i] for i in range(3)]
-                e2 = [P[c][i] - P[a][i] for i in range(3)]
-                s1 = (UV[b][0] - UV[a][0], UV[b][1] - UV[a][1])
-                s2 = (UV[c][0] - UV[a][0], UV[c][1] - UV[a][1])
-                det = s1[0] * s2[1] - s2[0] * s1[1]
+                pa, pb, pc = P[a], P[b], P[c]
+                ua, ub, uc = UV[a], UV[b], UV[c]
+                best = 0.0
+                for (p, q, u, v) in ((pa, pb, ua, ub), (pb, pc, ub, uc), (pc, pa, uc, ua)):
+                    lu = math.hypot(v[0] - u[0], v[1] - u[1])
+                    if lu <= UV_EDGE_MIN:
+                        best = -1.0
+                        break
+                    r = math.sqrt((q[0] - p[0]) ** 2 + (q[1] - p[1]) ** 2 + (q[2] - p[2]) ** 2) / lu
+                    if r > best:
+                        best = r
+                if best <= 0.0:
+                    continue
+                e1 = [pb[i] - pa[i] for i in range(3)]
+                e2 = [pc[i] - pa[i] for i in range(3)]
                 x = (e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0])
                 area = 0.5 * math.sqrt(x[0] ** 2 + x[1] ** 2 + x[2] ** 2)
-                if abs(det) <= 1e-14 or area <= 1e-14:
+                if area <= 0.0:
                     continue
-                pu = [(e1[i] * s2[1] - e2[i] * s1[1]) / det for i in range(3)]
-                pv = [(e2[i] * s1[0] - e1[i] * s2[0]) / det for i in range(3)]
-                mx = max(sum(q * q for q in pu), sum(q * q for q in pv))
-                num += mx * area
+                num += best * best * area
                 den += area
             out.append(math.sqrt(num / den) if den > 0 else 0.0)
         except Exception:                      # noqa: BLE001
@@ -1421,10 +1629,34 @@ LOD_RATIOS = (1.0, 0.5, 0.25, 0.12)
 LOD_MIN_FACES = 250        # smaller meshes keep the LOD0 geometry at every LOD
 
 
-def make_lod_object(src_obj, src_data, name, li):
+LOD0_ONLY = [False]         # (set by an export that writes one LOD a mesh: a new mesh's LODs are dropped
+                            # again, so add_new_meshes doesn't reduce them - see drop_lods)
+new_mesh_lods = {}          # new mesh name -> the LODs its objects gave (add_new_meshes)
+unchanged_at_start = [None] # the objects an export found unchanged when it began (None: couldn't tell)
+stale_unskipped = set()     # objects unchanged, written anyway: their file's other LODs are an older model's
+
+
+def lod_ratio(mesh, li):
+    """How much of LOD0's triangles LOD `li` keeps: what the model's own LODs keep (its index counts,
+    as the file holds them), or 50%, 25%, 12% where the model doesn't say."""
+    try:
+        ic = [l.index_count for l in mesh.lods]
+        # (only where its LODs do get smaller one after the other: a file whose LODs hold another
+        # model, or equal LODs, says nothing about how far to reduce)
+        if ic[0] > 0 and len(ic) > 1 and all(0 < b < a for a, b in zip(ic, ic[1:])):
+            if li < len(ic):
+                return max(0.02, ic[li] / ic[0])
+            return max(0.02, ic[-1] / ic[0] * 0.5 ** (li - len(ic) + 1))     # (a LOD past the model's: half again)
+    except Exception:                          # noqa: BLE001
+        pass
+    return LOD_RATIOS[min(li, len(LOD_RATIOS) - 1)]
+
+
+def make_lod_object(src_obj, src_data, name, li, ratio=None, reduce=True):
     """An object for a LOD the scene doesn't have: the LOD0 object's geometry (`src_data`, as the
-    user has it), reduced with Blender's Decimate for LODs 1+ (to 50%, 25%, 12%) when it has enough
-    faces to be worth it. UVs, materials and vertex groups come through. -> the object (temporary)."""
+    user has it), reduced with Blender's Decimate for LODs 1+ when it has enough faces to be worth
+    it - to `ratio` of its faces (see lod_ratio), or 50%, 25%, 12%. UVs, materials and vertex groups
+    come through. -> the object (temporary)."""
     bpy = _bpy()
     t = src_obj.copy()
     t.data = src_data.copy()
@@ -1433,8 +1665,9 @@ def make_lod_object(src_obj, src_data, name, li):
         t["mmb_lod_source"] = 0                # its vertex order attribute counts in LOD0's numbering
     for c in (src_obj.users_collection or [bpy.context.scene.collection]):
         c.objects.link(t)
-    ratio = LOD_RATIOS[min(li, len(LOD_RATIOS) - 1)]
-    if ratio < 1.0 and len(t.data.polygons) >= LOD_MIN_FACES:
+    if ratio is None:
+        ratio = LOD_RATIOS[min(li, len(LOD_RATIOS) - 1)]
+    if reduce and ratio < 1.0 and len(t.data.polygons) >= LOD_MIN_FACES:
         try:
             for md in list(t.modifiers):
                 t.modifiers.remove(md)
@@ -1600,9 +1833,6 @@ def refresh_changed(asset, path, mesh_indices):
     return lines
 
 
-# ---- after an export: the scene shows what the model now holds -------------------------------------------
-BACKUP_SUFFIX = " (before export)"
-
 
 def collect_written(asset_now, only=None):
     """Before the export's temporary split objects are removed: which mesh LODs the scene had objects
@@ -1744,6 +1974,27 @@ def mark_imported(obj, buf, lod, weights=None):
 
 
 EXPORTED_KEY = "amt_as_exported"   # on an object: its mark is from an export (the file's rows are in the export's order, not the object's)
+
+
+def resign(asset, path, mesh_indices, names):
+    """After an export re-laid the data of meshes it didn't otherwise write (their other LODs were
+    taken out): the objects in `names`, unchanged when the export began, are noted against the bytes
+    the file now holds for their LOD0, so the next export still finds them unchanged."""
+    bpy = _bpy()
+    buf = None
+    for mi in mesh_indices:
+        if mi >= len(asset.meshes) or not asset.meshes[mi].lods:
+            continue
+        lod = asset.meshes[mi].lods[0]
+        o = bpy.data.objects.get(lod.blender_obj_name or f"{asset.meshes[mi].name}_LOD0")
+        if o is None or o.name not in names or not o.get(PRINT_KEY):
+            continue
+        try:
+            if buf is None:
+                buf = _pkg().get_merged_mmb(path).getvalue()
+            o[PRINT_KEY] = o[PRINT_KEY].split("/", 1)[0] + "/" + _lod_signature(buf, lod)
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] {e}")
 
 
 def mark_exported(asset, path, written):
@@ -2538,6 +2789,317 @@ def rebuild_cluster_data(path, mesh_indices=None):
         fh.write(out)
     plain = drop_cluster_data(path, cannot_set) if cannot_set else []
     return [m.name for m in can], plain
+
+
+def _file_pad(data, sk):
+    """What the file fills its LOD data gaps with: the game's u16 0x7FFA, or 0xFF (its development
+    files) - read from the first gap it has, before a second stream or after the indices."""
+    for m in sk.meshes:
+        for l in m.lods:
+            if not l.data_size:
+                continue
+            w = _index_width(l) or 2
+            g0 = l.data_offset + l.vertex_count * m.vertex_stride
+            g1 = l.data_offset + (l.vertex_data_offset_b - l.vertex_data_offset_a)
+            e0 = l.data_offset + (l.face_block_offset - l.vertex_data_offset_a) + l.index_count * w
+            e1 = l.data_offset + l.data_size
+            for a, b in ((g0, g1), (e0, e1)):
+                if 0 < b - a <= 64:
+                    return b"\xff\xff" if set(data[a:b]) == {0xFF} else PAD
+    return PAD
+
+
+def lod_streams(data, m, l):
+    """A LOD as set_lods takes it: (vertex count, index count, first stream, second stream, index
+    bytes, index width)."""
+    _P, _T, s0, s1 = lod_raw(data, m, l)
+    w = _index_width(l) or 2
+    bi = l.data_offset + (l.face_block_offset - l.vertex_data_offset_a)
+    return l.vertex_count, l.index_count, s0, s1, bytes(data[bi:bi + l.index_count * w]), w
+
+
+def set_lods(path, mesh_index, streams):
+    """Writes one mesh's LODs anew: `streams` is its LODs from the first, each as lod_streams() gives
+    one (LODs the mesh keeps: read from the file; new ones: from wherever they were encoded). LOD
+    records are added or removed to fit, the LODs' data laid out as the game lays it out, and what
+    hangs on the LOD count follows.
+
+    The layout (every model in the game, amt_mmb_catalogue Dec 2026): a mesh's LOD data is one chain,
+    smallest LOD first, each LOD's three stream offsets counted along it, every stream starting on a
+    multiple of its stride, the gaps filled as the file fills them. In the file the mesh's last LOD
+    sits inside the header; the others all inside it too when they are small (64 KB together), else
+    all after it. One LOD: map 00 00 00 F0 (v11: all 0), flag bit 4 clear, ray-tracing LOD offset 0.
+    Cluster data of the LODs kept stays; a new LOD has none until rebuild_cluster_data makes it.
+    The result is read back and compared before anything is written. -> the mesh's name."""
+    data = bytearray(_read_bytes(path))
+    with contextlib.redirect_stdout(io.StringIO()):
+        sk = parse_bytes(data)
+    m = sk.meshes[mesh_index]
+    n, k = len(m.lods), len(streams)
+    if not n or not 1 <= k <= 7:
+        raise ValueError(f"{m.name}: a mesh has 1 to 7 LODs")
+    v11 = 4 if sk.version == 11 else 0          # (v11 records have a word after the vertex count)
+    rec = (40 if v11 else 36) + (28 if m.lod_info_type == 2 else 0)
+    vs, ns = m.vertex_stride, m.normals_stride
+    size = unpack("<I", data[4:8])[0]
+    blocks = sorted((l.data_offset, l.data_size, mm.index, l.index) for mm in sk.meshes for l in mm.lods if l.data_size)
+    if not blocks:
+        raise ValueError("the model has no LOD data")
+    hdr_end = blocks[0][0]
+    pos = hdr_end
+    for a, sz, _mi, _li in blocks:               # (the LOD data must tile: nothing between the blocks)
+        if a != pos or (a < size < a + sz):
+            raise ValueError("the model's LOD data isn't laid out block after block")
+        pos = a + sz
+    secs = _sec_blocks(data, sk)
+    for a, sz, _mi, _li in secs:
+        if a != pos:
+            raise ValueError("the model's cluster data isn't laid out block after block")
+        pos = a + sz
+    if pos != len(data):
+        raise ValueError("the model has bytes after its last block")
+    # ---- the chain: smallest LOD first
+    wide = any(st[5] == 4 for st in streams) or any(st[0] > 65535 for st in streams)
+    fill = _file_pad(data, sk)
+    lay = {}                                     # LOD -> (block, A, B, C, width)
+    run = 0
+    for j in range(k - 1, -1, -1):
+        vc, ic, s0, s1, idx, w = streams[j]
+        if len(s0) != vc * vs or len(s1) != vc * ns or len(idx) != ic * w:
+            raise ValueError(f"{m.name}: LOD{j}'s data doesn't fit its counts")
+        if wide and w == 2:                      # (one index width a mesh: see fix_index_width)
+            idx = pack("<%dI" % ic, *unpack("<%dH" % ic, idx))
+            w = 4
+        g1 = (-(run + len(s0))) % ns if ns else 0
+        b_off = run + len(s0) + g1
+        c_off = b_off + len(s1)
+        if c_off % w:
+            raise ValueError(f"{m.name}: LOD{j}'s streams don't end on an index boundary")
+        blk = s0 + (fill * (g1 // 2 + 1))[:g1] + s1 + idx
+        g2 = (-(run + len(blk))) % vs if vs else 0
+        blk += (fill * (g2 // 2 + 1))[:g2]
+        lay[j] = (blk, run, b_off, c_off, w)
+        run += len(blk)
+    # ---- where the blocks go: the mesh's last LOD in the header, the rest as the mesh has them
+    # (the game keeps a mesh wholly in the header while its LODs before the last come to about 64 KB:
+    # the largest such mesh in 234 models has 64,968 bytes there, the smallest split one 64,680)
+    all_hdr = k == 1 or sum(len(lay[j][0]) for j in range(k - 1)) <= 65536
+    in_hdr, out_hdr, seen_h, seen_a = [], [], False, False
+    for a, sz, mi, li in blocks:
+        if mi == mesh_index:
+            if a < size and not seen_h:
+                in_hdr.append(None)
+                seen_h = True
+            elif a >= size and not seen_a:
+                out_hdr.append(None)
+                seen_a = True
+            continue
+        (in_hdr if a < size else out_hdr).append((mi, li, bytes(data[a:a + sz])))
+    if not seen_h:
+        in_hdr.append(None)
+    if not seen_a:
+        out_hdr.append(None)
+    mine_h = list(range(k - 1, -1, -1)) if all_hdr else [k - 1]
+    mine_a = [] if all_hdr else list(range(k - 2, -1, -1))
+    delta = (k - n) * rec
+    at_of, body, pos = {}, bytearray(), hdr_end + delta
+    for region, own in ((in_hdr, mine_h), (out_hdr, mine_a)):
+        for it in region:
+            for mi, li, b in ([(mesh_index, j, lay[j][0]) for j in own] if it is None else [it]):
+                at_of[(mi, li)] = pos
+                body += b
+                pos += len(b)
+        if region is in_hdr:
+            new_size = pos
+    sec_at = {}
+    for a, sz, mi, li in secs:
+        if mi == mesh_index and li >= k:
+            continue
+        sec_at[(mi, li)] = pos
+        body += data[a:a + sz]
+        pos += sz
+    # ---- the header
+    head = bytearray(data[:hdr_end])
+    for mm in sk.meshes:
+        for l in mm.lods:
+            key = (mm.index, l.index)
+            if key in at_of and mm.index != mesh_index:
+                head[l.start_offset + v11 + 24:l.start_offset + v11 + 28] = pack("<I", at_of[key])
+            if key in sec_at:
+                head[l.start_offset + v11 + 56:l.start_offset + v11 + 60] = pack("<I", sec_at[key])
+    p0 = m.lods[0].start_offset
+    recs = bytearray()
+    for j in range(k):
+        blk, a_off, b_off, c_off, w = lay[j]
+        vc, ic = streams[j][0], streams[j][1]
+        if j < n:
+            r_ = bytearray(head[m.lods[j].start_offset:m.lods[j].start_offset + rec])
+        else:
+            r_ = bytearray(rec)                  # (a new LOD: no switch value, no cluster data yet)
+        r_[0:4] = pack("<I", vc)
+        if v11:
+            r_[4:8] = pack("<I", a_off // vs if vs else 0)     # (its first vertex: the vertex offset, in vertices)
+        r_[v11 + 4:v11 + 32] = pack("<7I", ic, c_off // w, a_off, b_off, c_off, at_of[(mesh_index, j)], len(blk))
+        recs += r_
+    fa = _flag_at(m)
+    tf = _tail_fields(data, sk, m)
+    if tf:
+        head[tf[1]:tf[1] + 16] = pack("<4I", 1 if wide else 0, sum(st[0] for st in streams), sum(st[1] for st in streams),
+                                      sum(len(lay[j][0]) for j in range(k)))
+        if sk.version == 17:
+            wv = unpack("<I", head[tf[1] + 16:tf[1] + 20])[0]
+            head[tf[1] + 16:tf[1] + 20] = pack("<I", 0 if k == 1 else min(wv, k - 1))
+    head[p0 - 5] = k
+    if k == 1:
+        head[p0 - 4:p0] = bytes(4) if v11 else _lod_map(1, 0)
+        head[fa] = head[fa] & ~4 & 0xFF
+    elif k != n:                                 # (each level its own LOD; the count follows in write_lod_maps)
+        head[p0 - 4:p0] = _lod_map(k) if (v11 or head[fa] & 4) else _lod_map(k, 0)
+    head[4:8] = pack("<I", new_size)
+    out = head[:p0] + recs + head[p0 + n * rec:] + body
+    with contextlib.redirect_stdout(io.StringIO()):
+        check = parse_bytes(out)
+    if [x.name for x in check.meshes] != [x.name for x in sk.meshes] or len(check.meshes[mesh_index].lods) != k:
+        raise ValueError("the LODs didn't read back: file left as it was")
+    for mm, c in zip(sk.meshes, check.meshes):
+        if mm.index == mesh_index:
+            for j, l in enumerate(c.lods):
+                got = lod_streams(out, c, l)
+                want_idx = lay[j][0][lay[j][3] - lay[j][1]:lay[j][3] - lay[j][1] + got[1] * got[5]]
+                if got[:4] != tuple(streams[j][:4]) or got[4] != want_idx:
+                    raise ValueError(f"{mm.name}: LOD{j} didn't read back the same: file left as it was")
+        else:
+            for l, q in zip(mm.lods, c.lods):
+                if bytes(data[l.data_offset:l.data_offset + l.data_size]) != bytes(out[q.data_offset:q.data_offset + q.data_size]):
+                    raise ValueError(f"{mm.name}: its LOD data moved wrongly: file left as it was")
+    bad = [x for x in lod_layout_problems(out, check, {mesh_index}) if x[0] == m.name]
+    if bad:
+        raise ValueError(f"the LOD layout isn't the game's ({bad[:2]}): file left as it was")
+    with open(path, "wb") as fh:
+        fh.write(out)
+    try:                                         # (a mesh's bounds hold every LOD's vertices)
+        write_bounds(path, mesh_index)
+    except Exception as e:                       # noqa: BLE001
+        print(f"[AFoPMT] bounds of {m.name} not re-measured: {e}")
+    return m.name
+
+
+STANDARD_LODS = 4            # LOD0 to LOD3: what a mesh with LODs has (16,251 of v17's 19,827 rigid ones)
+
+
+def refresh_mesh(asset, path, index):
+    """The loaded model's mesh `index` made what the file now holds (its LOD records changed)."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        nm = parse_bytes(_read_bytes(path)).meshes[index]
+    old = asset.meshes[index]
+    nm.parent_sk_mesh = asset
+    for a, b in zip(nm.lods, old.lods):
+        a.blender_obj_name = getattr(b, "blender_obj_name", None)
+    for k in ("zeroed_out_in_session", "zeroed_out_in_mmb"):
+        if hasattr(old, k):
+            setattr(nm, k, getattr(old, k))
+    asset.meshes[index] = nm
+    _sync_offsets(asset, path)
+    return nm
+
+
+def encode_lod(mod_file, asset, index, obj):
+    """A LOD's data as the exporter writes `obj` (triangulated, in export space) for mesh `index`:
+    written as the mesh's first LOD into a scratch copy of the file, and read from there - the
+    exporter's own encoding, in the mesh's own vertex layout. -> streams for set_lods()."""
+    import shutil
+    P = _pkg()
+    sw = _bpy().context.scene.SWOMT
+    scratch = mod_file + ".amt_lod"
+    keep_path = sw.get("AssetPath", "")
+    m = asset.meshes[index]
+    keep_name = m.lods[0].blender_obj_name
+    shutil.copyfile(mod_file, scratch)
+    try:
+        m.lods[0].blender_obj_name = obj.name
+        sw["AssetPath"] = scratch
+        with contextlib.redirect_stdout(io.StringIO()):
+            P.BME._write_mod_file(edited_lod_index_per_mesh={index: 0}, out_path=scratch, src_path=scratch)
+        data = _read_bytes(scratch)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sk = parse_bytes(data)
+        return lod_streams(data, sk.meshes[index], sk.meshes[index].lods[0])
+    finally:
+        sw["AssetPath"] = keep_path
+        m.lods[0].blender_obj_name = keep_name
+        _sync_offsets(asset, mod_file)
+        for f in (scratch, scratch + ".bak"):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+
+def standard_lods(mod_file, asset, index, compute_normals=False):
+    """Mesh `index` written with LOD0 to LOD3 (STANDARD_LODS): LODs past the fourth are taken out;
+    LODs it lacks are added - from the scene's <mesh>_LOD<n> object where there is one, else made from
+    its LOD0 object with Decimate (50%, 25%, 12%; a small mesh keeps the LOD0 geometry). -> a line, or
+    None when it has four already."""
+    bpy = _bpy()
+    P = _pkg()
+    m = refresh_mesh(asset, mod_file, index)
+    n = len(m.lods)
+    if n == STANDARD_LODS or not m.lods or not m.lods[0].data_size:
+        return None
+    if n > STANDARD_LODS:
+        drop_lods(mod_file, [index], keep=STANDARD_LODS)
+        refresh_mesh(asset, mod_file, index)
+        return f"'{m.name}': written with LOD0 to LOD3 (it had {n} LODs)"
+    o0 = bpy.data.objects.get(m.lods[0].blender_obj_name or f"{m.name}_LOD0")
+    if o0 is None or o0.type != 'MESH' or not len(o0.data.vertices):
+        return None
+    data = _read_bytes(mod_file)
+    streams = [lod_streams(data, m, l) for l in m.lods]
+    made, by_hand = 0, 0
+    for li in range(n, STANDARD_LODS):
+        hand = bpy.data.objects.get(f"{m.name}_LOD{li}")
+        if hand is not None and (hand.type != 'MESH' or not len(hand.data.vertices)):
+            hand = None
+        t = make_lod_object(hand or o0, (hand or o0).data, f"{m.name}_LOD{li}_amt", li if hand is None else 0,
+                            None if hand is not None else lod_ratio(m, li))
+        try:
+            was = t.data
+            P.BME._triangulate_object(t, compute_normals=compute_normals)
+            if t.data is not was and was.users == 0:
+                bpy.data.meshes.remove(was)
+            to_export_space(t, asset)
+            if not t.data.uv_layers:
+                t.data.uv_layers.new(name="UVMap")
+            st = encode_lod(mod_file, asset, index, t)
+        finally:
+            remove_temp(t)
+        if hand is None and (st[0] > streams[-1][0] or st[1] > streams[-1][1]):
+            st = streams[-1]                   # (it didn't come out smaller - thin or scattered geometry: the LOD before it again)
+        streams.append(st)
+        made += hand is None
+        by_hand += hand is not None
+    set_lods(mod_file, index, streams)
+    refresh_mesh(asset, mod_file, index)
+    return (f"'{m.name}': written with LOD0 to LOD3 (it had {n}: "
+            + ", ".join(x for x in (f"{made} made from its LOD0" if made else "", f"{by_hand} from the scene's LOD objects" if by_hand else "") if x) + ")")
+
+
+def drop_lods(path, mesh_indices, keep=1):
+    """The given meshes written with their first `keep` LODs only (see set_lods): one LOD, shown at
+    every distance, or the standard four of a mesh that has more. Cloth meshes should not be given
+    (their .mcloth has rows per LOD). -> [names of the meshes changed]."""
+    done = []
+    for mi in sorted(set(mesh_indices or ())):
+        data = _read_bytes(path)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sk = parse_bytes(data)
+        if not 0 <= mi < len(sk.meshes):
+            continue
+        m = sk.meshes[mi]
+        if len(m.lods) <= keep or not m.lods[0].data_size:
+            continue
+        done.append(set_lods(path, mi, [lod_streams(data, m, l) for l in m.lods[:keep]]))
+    return done
 
 
 def drop_cluster_data(path, mesh_indices=None):

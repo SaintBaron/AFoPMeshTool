@@ -101,7 +101,10 @@ def _scene_checks(asset):
                     none_ += 1
                 elif cap is not None and n > cap:
                     over += 1
-            pin = o.parent_bone if (o.parent_type == 'BONE' and o.parent_bone in bone_set) else bones[0]
+            try:
+                pin = SS.pin_bone(o, asset) if asset is not None and getattr(asset, "bones", None) else bones[0]
+            except Exception:                  # noqa: BLE001
+                pin = o.parent_bone if (o.parent_type == 'BONE' and o.parent_bone in bone_set) else bones[0]
             if none_ and none_ < len(me.vertices):
                 problems.append(f"{name}: {none_} of {len(me.vertices)} vertices have no bone weights - the export "
                                 f"pins them to '{pin}', so they won't bend with the rest of the mesh")
