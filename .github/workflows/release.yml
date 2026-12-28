@@ -1,0 +1,72 @@
+# Publishes the add-on as a GitHub Release whenever the dev branch changes: the whole repo zipped as
+# AFoPMeshTool-vX.Y.Z.zip (X.Y.Z from bl_info in __init__.py), with the release_manifest.json the
+# add-on's updater checks. The updater only offers a release whose version is higher than the one
+# installed, so bump the version in __init__.py for people to be offered it. A push without a bump
+# replaces the zip on the release of that version.
+name: Release
+
+on:
+  push:
+    branches: [dev]
+    paths-ignore: [".github/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the zip
+        id: build
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, re, subprocess, sys, zipfile
+
+          TOP = "AFoPMeshTool"
+          SKIP = (".github/", ".gitignore", ".gitattributes", "release_manifest.json")
+
+          src = open("__init__.py", encoding="utf-8").read()
+          m = re.search(r'"version"\s*:\s*\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', src)
+          if not m:
+              sys.exit("no version found in __init__.py's bl_info")
+          ver = [int(x) for x in m.groups()]
+          name = "AFoPMeshTool-v%d.%d.%d.zip" % tuple(ver)
+
+          files = subprocess.run(["git", "ls-files", "-z"], check=True, capture_output=True).stdout.decode().split("\0")
+          files = sorted(f for f in files if f and not f.startswith(SKIP) and os.path.isfile(f))
+          for f in files:
+              if f.endswith(".py"):
+                  compile(open(f, encoding="utf-8").read(), f, "exec")   # (a file that doesn't compile stops the release)
+
+          manifest = {"version": ver, "files": {f: hashlib.sha256(open(f, "rb").read()).hexdigest() for f in files}}
+          with zipfile.ZipFile(name, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for f in files:
+                  z.write(f, "%s/%s" % (TOP, f))
+              z.writestr("%s/release_manifest.json" % TOP, json.dumps(manifest, indent=1))
+
+          out = os.environ.get("GITHUB_OUTPUT")
+          if out:
+              with open(out, "a") as fh:
+                  fh.write("tag=v%d.%d.%d\nzip=%s\n" % (tuple(ver) + (name,)))
+          print(name, len(files), "files")
+          PY
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.build.outputs.tag }}
+          ZIP: ${{ steps.build.outputs.zip }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" --clobber
+          else
+            gh release create "$TAG" "$ZIP" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
+          fi
