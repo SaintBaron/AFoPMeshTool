@@ -2,11 +2,11 @@
  "version": [
   0,
   2,
-  82
+  84
  ],
  "files": {
-  "README.md": "b73333b6e876c6a483f715d2029a38e281e18806b9e873a789c44c6b0f53e348",
-  "__init__.py": "04718c0c043026f183d3a3a13ad2b3f496dfd40593ef1d24d0bfa6f9feede346",
+  "README.md": "6be0db20d2cbf2e88120d777f3fe60fa4300d7365272e50efd02f0fde43113f7",
+  "__init__.py": "c0cd89965a83736ef50b8f60fff63ab9216f4387bc20e90ef55c9da29b61c668",
   "anim_io.py": "f9206f435d528cf1dbdc607aeafd86be7e5cb9ab0856166b20d923e73b7da9eb",
   "animsys.py": "de27b5964bffbf7c049714cc96d5ef869f438efe93ddda88e67e35f5db84069f",
   "cloth_export.py": "61c232bc446868e9cc90941eba0277f8202919965788a1db9d82b1df9f7823e6",
@@ -16,7 +16,7 @@
   "features.py": "232ac42aaf851a4be376221130d844be8f3363cff396bcbb86ba314f0cca1eb9",
   "ffbv2.py": "e2dbda5aedf9c7b69589d287b715b3f4592018f8b149ab93646f57e8e545d2c2",
   "game_pull.py": "8d3b7fd7cf41928a0d99565e01ad20f74e08e1d0873aa9cb0788a8ad4de14dad",
-  "game_ui.py": "2f97c7ac863c58ffce1f3a0d60c23578582994dd44bf8e8eec56fc7192cf47d6",
+  "game_ui.py": "61055578e9abc1bd57507afd117ded3f415e9bd43d606f26895a46532179ac57",
   "graph_ui.py": "47522f84fef154df24985dbc7307395d7603c37f3196c31fc411f263ca30d19a",
   "index_worker.py": "ad58ff7e42932fac6b59203483402fc52f22bb55fa2ac51f94f530dc29b89905",
   "item_map.py": "4d2da4696a085a58529462e2cbf5939911b5cdc65eee1cfc557dfded87e099bf",
@@ -34,7 +34,7 @@
   "native/windows-arm64/pp_ooz.dll": "606948634adcee877ae5cbc1a9cd9bed7474396d1e023cb0817969087ff7f0f9",
   "native/windows-x86_64/pp_ooz.dll": "b1f883bda782e3a52821147fe270ababb363c5ff647607d593a65eeae215c3e4",
   "preflight.py": "e92224758364e79cc035412967c47d6a387de952e9f3cf124752b06e19d45058",
-  "scene_sync.py": "d6ae049831964194dc0874501758fb222537d744b5b9909aee0413f9b7d58b91",
+  "scene_sync.py": "9f332fa5c7e1268c12d2e5cef7d6f82a577616cda8b3e9c95746dcdb99a7e9a2",
   "sdf_archive.py": "9ad73ca6a1825421676f78266f3d77534f86d9f625aefc6de33d83de15ba4cb9",
   "txn.py": "0d0aeab6a08ec876cd12224e58a12aab4ce0e3f8cc788509af620a0ba8ff55c4",
   "updater.py": "b43ed4072e6e5c8c99899a533c2e099341f5fcb98b527d48431eb4dcdc79a62b",

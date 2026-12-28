@@ -2110,7 +2110,7 @@ def model_armature(asset, scene=None):
     want = {b.name for b in getattr(asset, "bones", ())}
     best = None
     for o in scene.objects:
-        if o.type != 'ARMATURE':
+        if o.type != 'ARMATURE' or o.get("amt_ignore"):   # (not a copy brought in to take from)
             continue
         if not (o.name == asset.name or o.name.startswith(asset.name + ".")):
             continue
@@ -2174,6 +2174,96 @@ def import_missing_lod0(context):
     refresh_marks(made)
     return n
 
+
+def _own_object(m, asset, scene):
+    bpy = _bpy()
+    for nm in (m.lods[0].blender_obj_name, f"{m.name}_LOD0"):
+        o = bpy.data.objects.get(nm) if nm else None
+        if o is not None and not o.get("amt_ignore") and is_model_object(o, asset, scene):
+            return o
+    return None
+
+
+def all_in_scene(context):
+    """Whether every mesh of the loaded model has its object in the scene already (so importing the
+    model again has nothing to bring in)."""
+    asset = _pkg().asset
+    if asset is None:
+        return False
+    ms = [m for m in asset.meshes if m.lods and m.lods[0].vertex_count]
+    return bool(ms) and all(_own_object(m, asset, context.scene) is not None for m in ms)
+
+
+def remove_model_objects(context):
+    """Takes the loaded model's mesh objects out of the scene (its armature stays), so the model can
+    be brought in again as its file has it. The copies kept to take from stay. -> how many."""
+    bpy = _bpy()
+    asset = _pkg().asset
+    gone = [o for o in list(context.scene.objects)
+            if o.type == 'MESH' and not o.get("amt_ignore") and is_model_object(o, asset, context.scene)]
+    for o in gone:
+        me = o.data
+        bpy.data.objects.remove(o, do_unlink=True)
+        if me is not None and me.users == 0:
+            bpy.data.meshes.remove(me)
+    return len(gone)
+
+
+def import_reference(context):
+    """The loaded model brought in a second time, whole, as the file has it: its own collection and
+    its own armature (Blender names them <model>.001, .002...), its meshes (LOD0) attached to that
+    armature (<mesh>_LOD0.001...). It is a copy to take from - weights to transfer back onto a mesh
+    that was replaced, a shape to compare with - and not the model: every object of it is marked to
+    be left out of what the tool does (exports, Model settings, graph objects).
+    -> [the mesh objects]."""
+    bpy = _bpy()
+    P = _pkg()
+    asset = P.asset
+    path = context.scene.SWOMT.AssetPath
+    if asset is None or not path or not os.path.isfile(path):
+        return []
+    merged = P.get_merged_mmb(path)
+    own_arm = model_armature(asset, context.scene)
+    home = model_collection(asset)
+    had = list(home.get(IMPORTED_KEY, [])) if home is not None else None
+    coll = bpy.data.collections.new(asset.name)          # (the name is taken: Blender adds .001)
+    context.scene.collection.children.link(coll)
+
+    def move(o):
+        for c in list(o.users_collection):
+            c.objects.unlink(o)
+        coll.objects.link(o)
+
+    arm = None
+    if getattr(asset, "bones", None):
+        arm = P.BMI.import_skeleton(asset)                # (a new armature: <model>.001)
+        arm["amt_ignore"] = True
+        move(arm)
+        if own_arm is not None:
+            arm.matrix_world = own_arm.matrix_world.copy()
+    made = []
+    for m in asset.meshes:
+        if not m.lods or not m.lods[0].vertex_count:
+            continue
+        keep = m.lods[0].blender_obj_name      # (the model's own object stays the one the export reads)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                obj = P.BMI.import_mesh(merged, skeletal_mesh=asset, mesh=m, lod_index=0)
+        finally:
+            m.lods[0].blender_obj_name = keep
+        obj["amt_ignore"] = True
+        if PRINT_KEY in obj:
+            del obj[PRINT_KEY]
+        _MARK_WEIGHTS.pop(obj.name_full, None)
+        move(obj)
+        if arm is not None:
+            P.BMI.parent_obj_to_armature(obj, arm, m)
+        made.append(obj)
+    if arm is not None and own_arm is None and made:
+        P.BMI.rotate_model(made[-1], arm)
+    if home is not None and had is not None:   # (what the model's collection remembers is as it was)
+        home[IMPORTED_KEY] = had
+    return made
 
 
 SPLIT_KEY = "amt_split_parts"

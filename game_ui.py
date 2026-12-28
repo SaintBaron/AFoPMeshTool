@@ -600,10 +600,17 @@ class AMTGameImport(bpy.types.Operator):
         extras_ui.auto_materials.last = (0, [])
         src = next((p for p in got if self.source and GP.norm(p).endswith(GP.norm(self.source))), None)
         extras_ui.PREFERRED_SOURCE[0] = (os.path.normcase(os.path.abspath(model)), src) if src else None
+        from . import _import_asked
+        _import_asked[0] = False
         try:
             r = bpy.ops.import_scene.afop_mmb(filepath=model)
         finally:
             extras_ui.PREFERRED_SOURCE[0] = None
+        if _import_asked[0]:                   # (already in the scene: the box that opened decides)
+            _import_asked[0] = False
+            context.scene.amt_game.last = f"{os.path.basename(model)} is already in the scene: choose what to do in the box that opened"
+            self.report({'INFO'}, context.scene.amt_game.last)
+            return {'FINISHED'}
         gs = context.scene.amt_game
         n_mat, mat_lines = extras_ui.auto_materials.last
         gs.last = (f"{os.path.basename(model)} imported; " + (mat_lines[0] if mat_lines else "no materials"))

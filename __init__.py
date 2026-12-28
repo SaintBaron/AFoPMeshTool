@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 6),
+    "version": (0, 2, 7),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -5277,6 +5277,67 @@ class ExportAllLODs:
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 
 
+_import_asked = [False]      # (set when an import stopped to ask: the caller's message says so)
+
+
+def _ask_import_again(filepath, materials, link_graph):
+    """Opens the 'already in the scene' box a moment later, in the main window: the import may have
+    been started from the file browser, which is closing, and a box can't be opened from there."""
+    def ask():
+        try:
+            wm = bpy.context.window_manager
+            win = next((w for w in wm.windows if not w.screen.is_temporary), None) or (wm.windows[0] if wm.windows else None)
+            if win is None:
+                return None
+            area = next((a for a in win.screen.areas if a.type == 'VIEW_3D'), None) or win.screen.areas[0]
+            region = next((r for r in area.regions if r.type == 'WINDOW'), None)
+            with bpy.context.temp_override(window=win, screen=win.screen, area=area, region=region):
+                bpy.ops.afop.import_again('INVOKE_DEFAULT', filepath=filepath, materials=materials, link_graph=link_graph)
+        except Exception as e:                 # noqa: BLE001
+            print(f"[AFoPMT] couldn't ask about the model already in the scene: {e}")
+        return None
+    bpy.app.timers.register(ask, first_interval=0.1)
+
+
+class AFOP_OT_import_again(bpy.types.Operator):
+    """The model is already in the scene: bring in a new copy, or replace the one that is there"""
+    bl_idname = "afop.import_again"
+    bl_label = "This model is already in the scene"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    filepath: bpy.props.StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+    materials: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
+    link_graph: bpy.props.BoolProperty(default=True, options={'HIDDEN', 'SKIP_SAVE'})
+    how: bpy.props.EnumProperty(
+        name="Import", default='NEW', options={'SKIP_SAVE'},
+        items=[('NEW', "Import as a new copy",
+                "A whole second copy of the model as the file has it - its own collection and armature, named "
+                ".001 - to take from (weights to transfer back, a shape to compare with). It isn't the model: "
+                "exports leave it out"),
+               ('REPLACE', "Replace the existing one",
+                "The model's meshes in the scene are removed and brought in again from the file. Changes "
+                "to them that weren't exported are lost")])
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=440)
+
+    def draw(self, context):
+        col = self.layout.column()
+        col.label(text=os.path.basename(self.filepath), icon="MESH_DATA")
+        col.prop(self, "how", expand=True)
+        box = col.box()
+        if self.how == 'NEW':
+            box.label(text="A whole second copy comes in (.001): its own collection and armature.")
+            box.label(text="It isn't the model: exports leave it out.")
+        else:
+            box.label(text="The model's meshes in the scene are removed and imported again.", icon="ERROR")
+            box.label(text="Changes to them that weren't exported are lost.")
+
+    def execute(self, context):
+        return bpy.ops.import_scene.afop_mmb(filepath=self.filepath, materials=self.materials,
+                                             link_graph=self.link_graph, if_loaded=self.how)
+
+
 class ImportAFoPModel(bpy.types.Operator, ImportHelper):
     """Import an Avatar: Frontiers of Pandora model (.mmb): loads it and brings its meshes into the scene"""
     bl_idname = "import_scene.afop_mmb"
@@ -5296,6 +5357,12 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
         description="After importing, find the model's graph object and load it in the Graph Objects "
                     "section, ready for Save (when no graph is loaded for this model already). Nothing "
                     "is written until you press Save or export")
+
+    if_loaded: bpy.props.EnumProperty(
+        name="If it is already in the scene", default='ASK', options={'HIDDEN', 'SKIP_SAVE'},
+        items=[('ASK', "Ask", "Ask which is meant"),
+               ('NEW', "Import as a new copy", "Bring a second copy in beside the model, to take from"),
+               ('REPLACE', "Replace the existing one", "Remove the model's meshes from the scene and bring them in again from the file")])
 
     def draw(self, context):
         self.layout.prop(self, "materials")
@@ -5326,6 +5393,46 @@ class ImportAFoPModel(bpy.types.Operator, ImportHelper):
         except Exception as e:                 # noqa: BLE001
             print(f"[AFoPMT] export version not reset: {e}")
         from . import scene_sync
+        if scene_sync.all_in_scene(context):
+            # the model is in the scene already. Asked which is meant: a second copy to take from, or
+            # the model brought in again in place of what is there
+            how = self.if_loaded
+            if how == 'ASK' and bpy.app.background:
+                how = 'NEW'                    # (no window to ask in)
+            if how == 'ASK':
+                _ask_import_again(self.filepath, self.materials, self.link_graph)
+                _import_asked[0] = True
+                _keep_tab(_tabs)
+                self.report({'INFO'}, f"{asset.name} is already in the scene: choose what to do in the box that opened.")
+                return {'FINISHED'}
+            if how == 'NEW':
+                try:
+                    refs = scene_sync.import_reference(context)
+                except Exception as e:         # noqa: BLE001
+                    import traceback
+                    traceback.print_exc()
+                    self.report({'ERROR'}, f"A second copy of {asset.name} couldn't be brought in: {e}")
+                    return {'CANCELLED'}
+                for o in context.selected_objects:
+                    o.select_set(False)
+                for o in refs:
+                    o.select_set(True)
+                if refs:
+                    context.view_layer.objects.active = refs[0]
+                _keep_tab(_tabs)
+                where = refs[0].users_collection[0].name if refs and refs[0].users_collection else asset.name
+                self.report({'INFO'}, (f"{asset.name}: a second copy brought in as \"{where}\" (its own armature, "
+                                       f"{len(refs)} mesh(es)). It isn't the model: exports leave it out. Delete it "
+                                       "when you're done.")[:400])
+                return {'FINISHED'}
+            try:                               # (REPLACE: the file read again, the scene's meshes of it removed)
+                _commit_model(_read_model(self.filepath), self.filepath)
+                scene_sync.remove_model_objects(context)
+            except Exception as e:             # noqa: BLE001
+                import traceback
+                traceback.print_exc()
+                self.report({'ERROR'}, f"{os.path.basename(self.filepath)} couldn't be brought in again: {e}")
+                return {'CANCELLED'}
         n = scene_sync.import_missing_lod0(context)
         msg = f"{asset.name}: {n} mesh(es) brought into the scene" if n else f"{asset.name}: every mesh is already in the scene"
         from . import features
@@ -6595,7 +6702,7 @@ def _export_mcloth_for_asset(out_mmb_path, operator=None):
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    for c in (ImportAFoPModel, ExportAFoPModel):
+    for c in (AFOP_OT_import_again, ImportAFoPModel, ExportAFoPModel):
         bpy.utils.register_class(c)
     bpy.types.TOPBAR_MT_file_import.append(_menu_import)
     bpy.types.TOPBAR_MT_file_export.append(_menu_export)
@@ -6667,7 +6774,7 @@ def unregister():
         pass
     bpy.types.TOPBAR_MT_file_import.remove(_menu_import)
     bpy.types.TOPBAR_MT_file_export.remove(_menu_export)
-    for c in (ImportAFoPModel, ExportAFoPModel):
+    for c in (AFOP_OT_import_again, ImportAFoPModel, ExportAFoPModel):
         bpy.utils.unregister_class(c)
     try:
         from . import game_ui

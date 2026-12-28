@@ -183,6 +183,21 @@ exactly with the half-size mip stored before it. Converted copies go to a new fo
 textures. BC1 textures are marked opaque, as the game treats them: BC1's see-through texels are
 black in colour and only appeared as holes in Blender.
 
+## Importing a model that is already in the scene (0.2.84)
+
+Importing a model whose meshes are all in the scene already used to do nothing ("every mesh is
+already in the scene"). It now asks, in a small box:
+
+- **Import as a new copy**: a whole second copy of the model as the file has it - its own
+  collection and its own armature (`<model>.001`), its meshes attached to that armature
+  (`<mesh>_LOD0.001`). It is there to take from - weights to transfer back onto a mesh you
+  replaced, a shape to compare with. It isn't the model: exports, Model settings and graph objects
+  leave it out. Delete it when you're done.
+- **Replace the existing one**: the model's meshes in the scene are removed and imported again
+  from the file. Changes to them that weren't exported are lost.
+
+A model with only some of its meshes in the scene still just has the missing ones brought in.
+
 ## Fixes from a last scan (0.2.82)
 
 - **Items, undo after Save**: Ctrl+Z after saving no longer offers the saved change for saving
