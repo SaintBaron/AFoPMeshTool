@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 7),
+    "version": (0, 2, 8),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -3775,6 +3775,27 @@ class SWOMTSettings(bpy.types.PropertyGroup):
                     "(<mesh>_LOD1 to _LOD3) are written either way",
         default=True,
     )
+    export_selected: bpy.props.BoolProperty(
+        name="Selected Objects", default=False,
+        description="Export only the meshes that are selected. The armature needn't be")
+    export_visible: bpy.props.BoolProperty(
+        name="Visible Objects", default=False,
+        description="Export only the meshes that are visible in the viewport")
+    export_active_collection: bpy.props.BoolProperty(
+        name="Active Collection", default=False,
+        description="Export only the meshes in the active collection and the collections inside it")
+    export_left_out: bpy.props.EnumProperty(
+        name="Left-out meshes", default='REMOVE',
+        description="What becomes of the model's meshes these limits leave out",
+        items=[('REMOVE', "Not in the file", "The exported model has only the meshes you chose, as if the others "
+                                             "were deleted from the scene (a model with cloth keeps "
+                                             "them as empty meshes). The scene itself keeps them"),
+               ('KEEP', "As in the original", "The other meshes are left in the model as its file has them: "
+                                              "changes you made to them aren't written, new ones aren't added")])
+    export_armature: bpy.props.BoolProperty(
+        name="Armature", default=True,
+        description="Bring the model's skeleton in line with the armature: bones added, removed or moved. "
+                    "Off: the skeleton stays as the model's file has it")
     export_unchanged: bpy.props.BoolProperty(
         name="Write unchanged meshes too",
         default=False,
@@ -4703,7 +4724,7 @@ class ExportAllLODs:
         # meshes are written against it
         try:
             _p = context.scene.SWOMT.AssetPath
-            if _p and os.path.isfile(_p):
+            if _p and os.path.isfile(_p) and context.scene.SWOMT.export_armature:
                 _backup(_p)
                 _sk_lines = scene_sync.sync_skeleton(asset, _p)
                 if _sk_lines:
@@ -5575,6 +5596,11 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
                 col.label(text="Replaced; the original kept once as .bak", icon="INFO")
             else:
                 col.label(text="Overwritten: nothing kept of the original", icon="ERROR")
+        # ---- Include: which of the scene's meshes, and the armature
+        g = self._group(layout, "AMT_PT_export_include", "Include")
+        if g is not None:
+            from . import export_include
+            export_include.draw(g, context, asset, _opt)
         # ---- Geometry
         g = self._group(layout, "AMT_PT_export_geometry", "Geometry")
         if g is not None:
@@ -5596,7 +5622,7 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
         # ---- Armature
         g = self._group(layout, "AMT_PT_export_armature", "Armature")
         if g is not None:
-            _opt(g.column(), "pose_as_rest", asset is not None and asset.bones)
+            _opt(g.column(), "pose_as_rest", asset is not None and asset.bones and SWOMT.export_armature)
         # ---- Cloth
         g = self._group(layout, "AMT_PT_export_cloth", "Cloth")
         if g is not None:
@@ -5631,8 +5657,18 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
         return {'RUNNING_MODAL'}
 
     def execute(self, context):
+        from . import export_include, scene_sync
+        export_include.release()
+        try:
+            return self._run(context)
+        finally:
+            scene_sync.left_as_is.clear()
+            export_include.release()
+
+    def _run(self, context):
+        import sys
         import tempfile
-        from . import scene_sync
+        from . import export_include, scene_sync
         if not any(o.type == 'MESH' for o in context.scene.objects):
             self.report({'ERROR'}, "The scene has no mesh object to export.")
             return {'CANCELLED'}
@@ -5647,6 +5683,33 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
                 self.report({'WARNING'}, f"{os.path.basename(_src) or 'The model file'} is no longer on disk: "
                                          "the model is built from the scene")
                 globals()["asset"] = None
+            took, left = export_include.split(context, asset)
+            if export_include.limited(context.scene.SWOMT) and not any(len(o.data.vertices) for o in took):
+                self.report({'ERROR'}, "Not exported: no mesh is within the export's limits (Include > Limit to).")
+                return {'CANCELLED'}
+            if asset is not None and asset.bones and not context.scene.SWOMT.export_armature:
+                _arm = scene_sync.export_armature(asset)
+                _have = {b.name for b in asset.bones}
+                _new = [b.name for b in _arm.data.bones if b.name not in _have] if _arm is not None and _arm.type == 'ARMATURE' else []
+                if _new:
+                    self.report({'WARNING'}, f"Armature is off (Include): {len(_new)} bone(s) of the armature aren't in the "
+                                             "model (" + ", ".join(_new[:4]) + ("..." if len(_new) > 4 else "") + "), so "
+                                             "weights on them aren't written. Tick Armature to add the bones")
+            _before, _keep = None, False
+            if left:
+                _keep = asset is not None and context.scene.SWOMT.export_left_out == 'KEEP'
+                _names = export_include.names(left)
+                if _keep:
+                    scene_sync.leave_as_is(asset, left)
+                elif asset is None or context.scene.SWOMT.keep_original_names or \
+                        _norm(bpy.path.ensure_ext(self.filepath, ".mmb")) != _norm(context.scene.SWOMT.AssetPath or ""):
+                    # (written beside the scene's model: the scene goes on being the whole model.
+                    # Written over it, the model is what was exported, as the dialog warns)
+                    _before = export_include.Before(context, sys.modules[__package__])
+                export_include.hold(left)
+                self.report({'INFO'}, f"{len(export_include.names(took))} mesh(es) exported; "
+                                      + ("as in the original: " if _keep else "left out: ")
+                                      + ", ".join(_names[:6]) + (f" (+{len(_names) - 6} more)" if len(_names) > 6 else ""))
             if asset is None:
                 scene_sync.prepare_without_model(context, tempfile.mkdtemp(prefix="afop_base_"))
         except ValueError as e:
@@ -5658,7 +5721,22 @@ class ExportAFoPModel(bpy.types.Operator, ExportHelper, ExportAllLODs):
             return {'CANCELLED'}
         target = bpy.path.ensure_ext(self.filepath, ".mmb")
         self._preview = bool(self.preview_only)
-        return _export_transaction(self, context, target)
+        self._part = _before is not None       # (the objects aren't marked as what the scene's model holds)
+        result = _export_transaction(self, context, target)
+        if left and _before is None and not _keep and result == {'FINISHED'} and not self._preview:
+            # (written over the scene's model: the model is now the part. Read again from its file, so
+            # the objects left out - still in the scene - are new meshes to the next export)
+            export_include.release()
+            globals()["_asset_source"] = None
+            ensure_asset(context)
+        if _before is not None:
+            export_include.release()
+            _back = _before.restore(context)
+            if _back and result == {'FINISHED'} and not self._preview:
+                self.report({'INFO'}, "Only the model was written: " + ", ".join(_back[:3]) + " left as it was, since "
+                                      "the scene is still the whole model (with 'Write new files as _MOD' on, the "
+                                      "part gets a graph object of its own)")
+        return result
 
 
 def _draw_export_preview(layout):
@@ -5935,7 +6013,7 @@ def _export_transaction(op, context, target):
                 globals()["_asset_source"] = _norm(target)
                 op._orig_src = src
             r = op._export_scene(context)
-            if r == {'FINISHED'} and sw.pose_as_rest:
+            if r == {'FINISHED'} and sw.pose_as_rest and sw.export_armature:
                 if ExportPosedBoneMatrices.poll(context):
                     _export_target = sw.AssetPath           # (onto the file just written)
                     bpy.ops.object.export_posed_bone_matrices()
@@ -6005,7 +6083,7 @@ def _export_transaction(op, context, target):
                         print(f"[AFoPMT] {e}")
                 _report_files(t.summary(), real_report)
                 t.commit()
-                if op._marks:
+                if op._marks and not getattr(op, "_part", False):
                     try:
                         scene_sync.mark_exported(op._marks[0], sw.AssetPath, op._marks[1])
                     except Exception as e:     # noqa: BLE001

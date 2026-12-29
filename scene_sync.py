@@ -336,6 +336,15 @@ def lod_object_names(mesh):
     return out
 
 
+left_as_is = set()               # meshes the export under way leaves as the file has them (Include > Limit to)
+
+
+def leave_as_is(asset, objs):
+    """The meshes of the model that `objs` are, for the export under way: neither written nor removed."""
+    gone = {o.name for o in objs}
+    left_as_is.update(m.index for m in asset.meshes if lod_object_names(m) & gone)
+
+
 def deleted_meshes(asset):
     """Meshes brought into the scene earlier whose objects are all gone now. -> [mesh index]."""
     bpy = _bpy()
@@ -343,7 +352,7 @@ def deleted_meshes(asset):
     imported = set(coll.get(IMPORTED_KEY, [])) if coll is not None else set()
     out = []
     for m in asset.meshes:
-        if m.name not in imported or m.zeroed_out_in_session or m.zeroed_out_in_mmb:
+        if m.name not in imported or m.zeroed_out_in_session or m.zeroed_out_in_mmb or m.index in left_as_is:
             continue
         if not any(bpy.data.objects.get(n) is not None for n in lod_object_names(m)):
             out.append(m.index)
@@ -3559,7 +3568,9 @@ def drop_meshes_bytes(data, indices):
             merged.append((a, b))
 
     def moved(o):
-        return o - sum(b - a for a, b in merged if b <= o)
+        # (what was cut before o - also the first part of a cut that runs across o: the end of the
+        # file's first part, when a dropped mesh's LOD data there is followed directly by its clusters)
+        return o - sum(min(b, o) - a for a, b in merged if a < o)
     out = bytearray()
     pos = 0
     for a, b in merged:
@@ -3604,9 +3615,10 @@ def drop_deleted(asset, path):
     if any(m.name.endswith(CLOTH_SUFFIXES) for m in sk.meshes):
         return []
     extra = {m.name: lod_object_names(m) for m in asset.meshes}
+    kept = {asset.meshes[i].name for i in left_as_is if i < len(asset.meshes)}
     gone = []
     for m in sk.meshes:
-        if m.name not in imported:
+        if m.name not in imported or m.name in kept:
             continue
         names = lod_object_names(m) | extra.get(m.name, set())
         if not any(bpy.data.objects.get(n) is not None for n in names):

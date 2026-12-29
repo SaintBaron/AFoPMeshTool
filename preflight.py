@@ -39,7 +39,9 @@ def _export_objects(asset):
             objs = []
     else:
         objs = [o for o in bpy.context.scene.objects if o.type == 'MESH']
-    return [o for o in objs if o.type == 'MESH' and len(o.data.vertices) and not o.get("amt_ignore")]
+    from . import export_include
+    took = set(export_include.split(bpy.context, asset)[0])
+    return [o for o in objs if o in took and len(o.data.vertices)]
 
 
 def _base(name):

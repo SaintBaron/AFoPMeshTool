@@ -2,16 +2,17 @@
  "version": [
   0,
   2,
-  84
+  87
  ],
  "files": {
-  "README.md": "6be0db20d2cbf2e88120d777f3fe60fa4300d7365272e50efd02f0fde43113f7",
-  "__init__.py": "c0cd89965a83736ef50b8f60fff63ab9216f4387bc20e90ef55c9da29b61c668",
+  "README.md": "a372b00db1eb70b8d9bf72f0d8a931fce70ab0836187aef8695b0d9ab05242ce",
+  "__init__.py": "91de06e5c81dadbf11926aad334da8875ff2948e130ba321cbc2280e1f27f419",
   "anim_io.py": "f9206f435d528cf1dbdc607aeafd86be7e5cb9ab0856166b20d923e73b7da9eb",
   "animsys.py": "de27b5964bffbf7c049714cc96d5ef869f438efe93ddda88e67e35f5db84069f",
   "cloth_export.py": "61c232bc446868e9cc90941eba0277f8202919965788a1db9d82b1df9f7823e6",
   "decl_io.py": "22afc56e735fc115bce502e2461dc791faefab919f4a1f6996d427099e3e6221",
   "dest.py": "480ff63874d832fd529b903cae6fb7ee22255d9f092bc98c0fc8ab89e210379c",
+  "export_include.py": "7916572eeee0f0c6262b47b81fcf15e12b73c88371fb555d48ab159ec8306b72",
   "extras_ui.py": "607812beff696074b721c26346e691b57c5e1fde8cf28561d6f4baa1ced7f9bf",
   "features.py": "232ac42aaf851a4be376221130d844be8f3363cff396bcbb86ba314f0cca1eb9",
   "ffbv2.py": "e2dbda5aedf9c7b69589d287b715b3f4592018f8b149ab93646f57e8e545d2c2",
@@ -33,8 +34,8 @@
   "native/macos-universal2/libpp_ooz.dylib": "a8a208dd9234034c9c9c7711871d57ee227e9966cf46b25bd635c2497a7a3e86",
   "native/windows-arm64/pp_ooz.dll": "606948634adcee877ae5cbc1a9cd9bed7474396d1e023cb0817969087ff7f0f9",
   "native/windows-x86_64/pp_ooz.dll": "b1f883bda782e3a52821147fe270ababb363c5ff647607d593a65eeae215c3e4",
-  "preflight.py": "e92224758364e79cc035412967c47d6a387de952e9f3cf124752b06e19d45058",
-  "scene_sync.py": "9f332fa5c7e1268c12d2e5cef7d6f82a577616cda8b3e9c95746dcdb99a7e9a2",
+  "preflight.py": "f11859d035f03769711248e7284abd9590a5d8a3d1833181d2c17150cef44b02",
+  "scene_sync.py": "c85d6a17c4601132e2f7a959a7f8224af8bf469c5ea3b8a5f646db5f43a47eed",
   "sdf_archive.py": "9ad73ca6a1825421676f78266f3d77534f86d9f625aefc6de33d83de15ba4cb9",
   "txn.py": "0d0aeab6a08ec876cd12224e58a12aab4ce0e3f8cc788509af620a0ba8ff55c4",
   "updater.py": "b43ed4072e6e5c8c99899a533c2e099341f5fcb98b527d48431eb4dcdc79a62b",
