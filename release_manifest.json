@@ -2,11 +2,11 @@
  "version": [
   0,
   2,
-  87
+  88
  ],
  "files": {
   "README.md": "a372b00db1eb70b8d9bf72f0d8a931fce70ab0836187aef8695b0d9ab05242ce",
-  "__init__.py": "91de06e5c81dadbf11926aad334da8875ff2948e130ba321cbc2280e1f27f419",
+  "__init__.py": "615dfb78724199d4e7e59799d33d61c9a310e26fd7992e75547fda934af194e0",
   "anim_io.py": "f9206f435d528cf1dbdc607aeafd86be7e5cb9ab0856166b20d923e73b7da9eb",
   "animsys.py": "de27b5964bffbf7c049714cc96d5ef869f438efe93ddda88e67e35f5db84069f",
   "cloth_export.py": "61c232bc446868e9cc90941eba0277f8202919965788a1db9d82b1df9f7823e6",
@@ -35,7 +35,7 @@
   "native/windows-arm64/pp_ooz.dll": "606948634adcee877ae5cbc1a9cd9bed7474396d1e023cb0817969087ff7f0f9",
   "native/windows-x86_64/pp_ooz.dll": "b1f883bda782e3a52821147fe270ababb363c5ff647607d593a65eeae215c3e4",
   "preflight.py": "f11859d035f03769711248e7284abd9590a5d8a3d1833181d2c17150cef44b02",
-  "scene_sync.py": "c85d6a17c4601132e2f7a959a7f8224af8bf469c5ea3b8a5f646db5f43a47eed",
+  "scene_sync.py": "f242f9fe2372e1b11a0c998b358cf5eee9e89f3547d5569f007b1ef0611c1675",
   "sdf_archive.py": "9ad73ca6a1825421676f78266f3d77534f86d9f625aefc6de33d83de15ba4cb9",
   "txn.py": "0d0aeab6a08ec876cd12224e58a12aab4ce0e3f8cc788509af620a0ba8ff55c4",
   "updater.py": "b43ed4072e6e5c8c99899a533c2e099341f5fcb98b527d48431eb4dcdc79a62b",

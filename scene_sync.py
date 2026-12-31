@@ -3600,10 +3600,26 @@ def drop_meshes_bytes(data, indices):
 last_dropped = []      # names of the meshes the last export took out of the model
 
 
+def _cloth_names(path, sk):
+    """The meshes a cloth model can't lose: its cloth meshes, and whatever else its .mcloth names."""
+    out = {m.name for m in sk.meshes if m.name.endswith(CLOTH_SUFFIXES)}
+    if not out:
+        return out
+    from . import mcloth as MC
+    src = MC.source_path(path)
+    if src:
+        try:
+            blob = _read_bytes(src)
+            out |= {m.name for m in sk.meshes if m.name.encode("latin-1", "replace") + b"\0" in blob}
+        except OSError:
+            pass
+    return out
+
+
 def drop_deleted(asset, path):
     """After an export: every mesh that was in the scene and has no object there any more is taken
     out of the model file (a mesh whose object is still there, empty, stays as a mesh that draws
-    nothing). Cloth models keep them (their .mcloth counts on the meshes). -> [lines]."""
+    nothing). A cloth model keeps its cloth meshes, and any other its .mcloth names. -> [lines]."""
     bpy = _bpy()
     del last_dropped[:]
     coll = _collection(asset)
@@ -3612,13 +3628,12 @@ def drop_deleted(asset, path):
         return []
     data = _read_bytes(path)
     sk = parse_bytes(data)
-    if any(m.name.endswith(CLOTH_SUFFIXES) for m in sk.meshes):
-        return []
+    held = _cloth_names(path, sk)              # (the .mcloth finds its meshes by name: those stay)
     extra = {m.name: lod_object_names(m) for m in asset.meshes}
     kept = {asset.meshes[i].name for i in left_as_is if i < len(asset.meshes)}
     gone = []
     for m in sk.meshes:
-        if m.name not in imported or m.name in kept:
+        if m.name not in imported or m.name in kept or m.name in held:
             continue
         names = lod_object_names(m) | extra.get(m.name, set())
         if not any(bpy.data.objects.get(n) is not None for n in names):

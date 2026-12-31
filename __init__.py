@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 8),
+    "version": (0, 2, 9),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -3789,7 +3789,7 @@ class SWOMTSettings(bpy.types.PropertyGroup):
         description="What becomes of the model's meshes these limits leave out",
         items=[('REMOVE', "Not in the file", "The exported model has only the meshes you chose, as if the others "
                                              "were deleted from the scene (a model with cloth keeps "
-                                             "them as empty meshes). The scene itself keeps them"),
+                                             "its cloth meshes, empty). The scene itself keeps them"),
                ('KEEP', "As in the original", "The other meshes are left in the model as its file has them: "
                                               "changes you made to them aren't written, new ones aren't added")])
     export_armature: bpy.props.BoolProperty(
