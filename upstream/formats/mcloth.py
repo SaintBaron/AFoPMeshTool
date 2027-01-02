@@ -591,7 +591,8 @@ def _build_single(data, blocks, tgt, block_name, new_vc, source, rebind,
             rows.append((nv, r))
     rows.sort()
     new_B = len(rows)
-    _validate_dense_output(tgt, new_vc, rows, block_name)
+    if not promote_dense:                      # (an explicit list may leave vertices out)
+        _validate_dense_output(tgt, new_vc, rows, block_name)
     # identity: same block, every row kept with its original index and order
     identity = (src_name == block_name and new_B == src_B
                 and all(nv == src_idx[r] for nv, r in rows))
@@ -700,7 +701,8 @@ def _build_values(data, blocks, tgt, block_name, new_vc, source, computed,
     rowvals.extend(computed)
     rowvals.sort(key=lambda rv: rv[0])
     new_B = len(rowvals)
-    _validate_dense_output(tgt, new_vc, rowvals, block_name)
+    if not promote_dense:                      # (an explicit list may leave vertices out)
+        _validate_dense_output(tgt, new_vc, rowvals, block_name)
 
     # fresh heights from the exported positions when geometry is available
     if rebind and block_name in rebind:

@@ -3,7 +3,7 @@ bl_info = {
     "name": "AFoP Mesh Tool",
     "author": "JasperZebra, J-Lyt, SaintBaron",
     "location": "Scene Properties > AFoP Mesh Tool Panel",
-    "version": (0, 2, 9),
+    "version": (0, 2, 10),
     "blender": (5, 0, 0),
     "description": "Imports skeletal meshes from AFoP .mmb files. Supports versions 11-17.",
     "category": "Import-Export"
@@ -3871,7 +3871,7 @@ class SWOMTSettings(bpy.types.PropertyGroup):
     export_vertex_colors: bpy.props.BoolProperty(
         name="Export Vertex Colors",
         default=False,
-        description="Write vertex colors from Blender into the exported file. When unchecked, the original vertex colors from the .mmb are preserved.",
+        description="Write vertex colors from Blender into the exported file. When unchecked, the original vertex colors from the .mmb are preserved. On cloth, a vertex whose Color_0 red is 0 stops moving with the cloth.",
         update=_on_export_vertex_colors_update,
     )
     cloth_donor_radius: bpy.props.FloatProperty(
@@ -4770,6 +4770,15 @@ class ExportAllLODs:
                             print(f"[AFoPMT] {_m.name}: its other LODs in the file aren't its LOD0's - it is written again")
                 except Exception as e:
                     print(f"[AFoPMT] LODs not checked: {e}")
+                # (cloth painted black in the file but still moving - exported before black vertices came off
+                # the cloth's list: written again, so that they do)
+                if context.scene.SWOMT.export_vertex_colors:
+                    try:
+                        from . import cloth_export as _ce
+                        scene_sync.export_skip.difference_update(
+                            _ce.objects_black_but_moving(asset, bpy.path.abspath(context.scene.SWOMT.AssetPath)))
+                    except Exception as e:
+                        print(f"[AFoPMT] black cloth vertices not checked: {e}")
                 if scene_sync.export_skip:
                     print(f"[AFoPMT] {len(scene_sync.export_skip)} object(s) unchanged since they were read from the model: left as they are in the file")
             # the empty object of a removed mesh is not geometry to write: the mesh stays as it is

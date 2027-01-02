@@ -150,6 +150,142 @@ def _sim_free_slot_flags(orig_vc, sim_name=None):
     return None
 
 
+def _release_black_vertices(out_mmb_path, data, blocks, remaps, computed, src_bytes, src_asset):
+    """Take every vertex whose exported Color_0 red is 0 off the cloth's list, as the game's own files
+    have it: on its cloth render meshes a vertex has a row exactly when that red is above 0. The colour
+    alone does not stop a vertex that still has a row. Edits `remaps` and `computed` in place.
+
+    A densely stored block has a row for every vertex whatever its colour, so only vertices painted
+    black since the model was loaded are taken off it, and it is written with an explicit list.
+    Returns ({block name: vertices taken off}, {dense blocks to write with an explicit list})."""
+    with open(out_mmb_path, 'rb') as f:
+        new_bytes = f.read()
+    asset = SkeletalMeshAsset()
+    asset.parse(io.BytesIO(new_bytes))
+    sources = {m.name: m for m in src_asset.meshes} if src_asset is not None else {}
+    released, promoted = {}, set()
+    for mesh in asset.meshes:
+        if not mesh.name.endswith('_CLOTH_RENDER'):
+            continue
+        for li in range(len(mesh.lods)):
+            name = mesh.name if li == 0 else f"{mesh.name}_LOD{li}"
+            if name not in remaps or name not in blocks:
+                continue
+            colours = mcloth.mmb_lod_color_bytes(new_bytes, mesh, li)
+            if colours is None:
+                continue
+            new_vc, src_block, old_to_new = remaps[name]
+            black = {v for v, c in enumerate(colours) if c[0] == 0}
+            if blocks[name].get('dense'):
+                src = sources.get(mesh.name)
+                was = (mcloth.mmb_lod_color_bytes(src_bytes, src, li)
+                       if src is not None and li < len(src.lods) else None)
+                if was is None:
+                    continue
+                black = {v for v in black if v >= len(was) or was[v][0] > 0}
+            rows = {old_to_new[v] for v in mcloth.block_vertex_indices(data, blocks[src_block])
+                    if old_to_new.get(v) is not None and old_to_new[v] < new_vc}
+            extra = computed.get(name) or []
+            rows.update(v for v, _values in extra)
+            off = rows & black
+            if off and off == rows:
+                # (no game file has a cloth block without a single row)
+                off.discard(min(off))
+                logger.warning("%s is painted black all over: one vertex stays on the cloth, because a "
+                               "cloth mesh needs at least one", name)
+            if not off:
+                continue
+            remaps[name] = (new_vc, src_block, {o: n for o, n in old_to_new.items() if n not in off})
+            if extra:
+                computed[name] = [(v, values) for v, values in extra if v not in off]
+            if blocks[name].get('dense'):
+                promoted.add(name)
+            released[name] = len(off)
+            if li == 0:
+                _release_lower_lods(out_mmb_path, new_bytes, data, blocks, remaps, mesh, off, released)
+    return released, promoted
+
+
+def _release_lower_lods(out_mmb_path, model, data, blocks, remaps, mesh, off, released):
+    """The same for the mesh's lower LODs that have no object in the scene (only LOD0 is imported, and
+    cloth keeps the LODs it came with): a vertex whose nearest LOD0 vertex was taken off the cloth is
+    painted black and taken off as well. Without it the part would move again at a distance."""
+    import numpy as np
+    top = mcloth.mmb_lod_float_positions(model, mesh, 0)
+    if top is None:
+        return
+    top = np.asarray(top, np.float32)
+    is_off = np.zeros(len(top), bool)
+    is_off[[v for v in off if v < len(top)]] = True
+    loaded = next((m for m in addon_state.asset.meshes if m.name == mesh.name), None)
+    paint = []
+    for li in range(1, len(mesh.lods)):
+        name = f"{mesh.name}_LOD{li}"
+        if name not in blocks or blocks[name].get('dense'):
+            continue
+        obj_name = (loaded.lods[li].blender_obj_name if loaded is not None and li < len(loaded.lods) else "") or name
+        obj = _scene_object(obj_name)
+        if obj is not None and len(obj.data.vertices):
+            continue                           # (it has colours of its own)
+        pos = mcloth.mmb_lod_float_positions(model, mesh, li)
+        if pos is None or mcloth.mmb_lod_color_bytes(model, mesh, li) is None:
+            continue
+        ids = [v for v in mcloth.block_vertex_indices(data, blocks[name]) if v < len(pos)]
+        gone = {v for v in ids
+                if is_off[int(np.argmin(((top - np.asarray(pos[v], np.float32)) ** 2).sum(1)))]}
+        if gone and len(gone) == len(ids):
+            gone.discard(min(gone))            # (a block keeps at least one row)
+        if not gone:
+            continue
+        vc, src, old_to_new = remaps.get(name) or (
+            mcloth.block_vertex_count(data, blocks[name]), name, {v: v for v in ids})
+        remaps[name] = (vc, src, {o: n for o, n in old_to_new.items() if n not in gone})
+        lod = mesh.lods[li]
+        higher = sum(mesh.lods[k].data_size for k in range(li + 1, len(mesh.lods)))
+        base = lod.data_offset + (lod.vertex_data_offset_b - higher)
+        paint += [base + v * mesh.normals_stride for v in gone]
+        released[name] = len(gone)
+    if paint:
+        with open(out_mmb_path, 'r+b') as f:
+            for at in paint:
+                f.seek(at)
+                f.write(b'\0')
+
+
+def objects_black_but_moving(asset, mmb_path):
+    """Names of the cloth render objects whose mesh in the file has vertices with Color_0 red 0 that the
+    .mcloth still moves (see _release_black_vertices; densely stored blocks are not judged)."""
+    names = set()
+    if not any(m.name.endswith('_CLOTH_RENDER') for m in asset.meshes):
+        return names
+    path = _source_mcloth_path(bpy.context.scene.SWOMT)
+    if not path or not os.path.isfile(path) or not os.path.isfile(mmb_path):
+        return names
+    with open(path, 'rb') as f:
+        data = f.read()
+    with open(mmb_path, 'rb') as f:
+        model = f.read()
+    held = SkeletalMeshAsset()
+    held.parse(io.BytesIO(model))
+    objects = {m.name: m for m in asset.meshes}
+    blocks = mcloth.parse_blocks(data)[1]
+    for mesh in held.meshes:
+        if not mesh.name.endswith('_CLOTH_RENDER') or mesh.name not in objects:
+            continue
+        for li in range(len(mesh.lods)):
+            block = blocks.get(mesh.name if li == 0 else f"{mesh.name}_LOD{li}")
+            if block is None or block.get('dense'):
+                continue
+            rows = mcloth.block_vertex_indices(data, block)
+            colours = mcloth.mmb_lod_color_bytes(model, mesh, li)
+            if colours is None or len(rows) < 2:
+                continue
+            if any(v < len(colours) and colours[v][0] == 0 for v in rows):
+                lods = objects[mesh.name].lods
+                names.add((lods[li].blender_obj_name if li < len(lods) else "") or f"{mesh.name}_LOD{li}")
+    return names
+
+
 def _export_mcloth_for_asset(out_mmb_path, operator=None):
     """
     After the mmb has been exported, remap the paired .mcloth for every cloth
@@ -1240,13 +1376,28 @@ def _export_mcloth_for_asset(out_mmb_path, operator=None):
         except OSError as e:
             logger.warning("Cloth color patch failed: %s", e)
 
+    released, promoted_dense_renders = {}, set()
+    if SWOMT.export_vertex_colors:
+        try:
+            released, promoted_dense_renders = _release_black_vertices(
+                out_mmb_path, data, blocks, remaps, computed, _src_bytes, _src_asset)
+        except Exception as e:                 # noqa: BLE001
+            logger.exception("Vertices painted black were left on the cloth: %s", e)
+            if operator:
+                operator.report({'WARNING'}, "Vertices painted black could not be taken off the cloth; "
+                                             "they will still move with it")
+    if released:
+        # (the game keeps its cached mapping unless the sim part of the file changes as well)
+        force_recook = True
+
     out_bytes, stats = mcloth.rewrite(data, remaps, rebind=rebind,
                                       computed=computed, sim=sim_args,
                                       sim_free=True,
                                       sim_reuse=sim_reuse_args,
                                       sim_move=sim_move_args,
                                       force_recook=force_recook,
-                                      promote_dense=promoted_dense_attachments)
+                                      promote_dense=(promoted_dense_attachments
+                                                     | promoted_dense_renders))
     out_path = os.path.splitext(out_mmb_path)[0] + '.mcloth'
     with open(out_path, 'wb') as f:
         f.write(out_bytes)
@@ -1265,6 +1416,9 @@ def _export_mcloth_for_asset(out_mmb_path, operator=None):
                     {'INFO'},
                     f"{sim_name}: expanded SIM quad table "
                     f"{old_quads}->{new_quads} records.")
+    if released and operator:
+        operator.report({'INFO'}, "Painted black, so no longer moved by the cloth: " + ', '.join(
+            f"{name} {n} vertices" for name, n in sorted(released.items())))
     if force_recook:
         logger.info(
             "Force Recook changed a numeric-zero SIM flag in all %d "

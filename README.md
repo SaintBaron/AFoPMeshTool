@@ -64,6 +64,7 @@ If you swap a mesh's geometry for another model's and need the original weights 
 The export dialog has a few options; the defaults are the safe ones.
 
 - **Write new files as _MOD** (on): every file the export would replace is written as `<name>_MOD` instead, so your originals are untouched. Turn it off to write under the original names; you can then choose whether the original is kept once as `.bak`.
+- **Include > Limit to**: export only the **Selected Objects**, the **Visible Objects** or the **Active Collection**. With more than one ticked, a mesh has to meet them all. The dialog lists what is left out. *Left out* decides what becomes of those meshes: **Not in the file** (the exported model has only what you chose; your scene keeps everything) or **As in the original** (they stay in the model as its file has them). Turn **Armature** off to leave the model's skeleton as it is.
 - **Export LOD0 only** (on): each mesh is written with a single level of detail, which the game shows at every distance. Turn it off to have LOD1 to LOD3 made from your LOD0.
 - **Write as**: the `.mmb` version to write. The latest is the default.
 

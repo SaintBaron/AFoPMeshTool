@@ -2,14 +2,14 @@
  "version": [
   0,
   2,
-  88
+  89
  ],
  "files": {
   "README.md": "a372b00db1eb70b8d9bf72f0d8a931fce70ab0836187aef8695b0d9ab05242ce",
-  "__init__.py": "615dfb78724199d4e7e59799d33d61c9a310e26fd7992e75547fda934af194e0",
+  "__init__.py": "6802eadab28c16fa7099cb1396838d59123bc3113fad2de93e556ff7be0d2b24",
   "anim_io.py": "f9206f435d528cf1dbdc607aeafd86be7e5cb9ab0856166b20d923e73b7da9eb",
   "animsys.py": "de27b5964bffbf7c049714cc96d5ef869f438efe93ddda88e67e35f5db84069f",
-  "cloth_export.py": "61c232bc446868e9cc90941eba0277f8202919965788a1db9d82b1df9f7823e6",
+  "cloth_export.py": "fbc6ceb363bf42a6d6c29b14e94f644dd38bdcc30a4897543b5b99c53c1bf3e3",
   "decl_io.py": "22afc56e735fc115bce502e2461dc791faefab919f4a1f6996d427099e3e6221",
   "dest.py": "480ff63874d832fd529b903cae6fb7ee22255d9f092bc98c0fc8ab89e210379c",
   "export_include.py": "7916572eeee0f0c6262b47b81fcf15e12b73c88371fb555d48ab159ec8306b72",
@@ -44,7 +44,7 @@
   "upstream/formats/anim_blockwriter.py": "37878831d36b20d58e3a99c1bf774834f119cf0ab98568c1db11b57de9c20e52",
   "upstream/formats/anim_writer.py": "3f121ea48e534b1e518607d259cd9766a646071a6f600015254fa52cd77f085e",
   "upstream/formats/banshee_patterns.py": "3f6ef4c5c65d76bafd8ca80f1d77e90ca8db6afc1be2113959110366eefed87e",
-  "upstream/formats/mcloth.py": "24cf6e1979ad71a19f72994bb1eb42e3329c415da886731a551841a8f6500190",
+  "upstream/formats/mcloth.py": "f5bdd170d531c85668dc2f6337be377b3ebf067ea09549907edb569d1ecb656c",
   "upstream/formats/mgraph.py": "3bcdef1ee8f7b743144571dec3e67df699fa815c60c8b07c84374ba13ba95a2a",
   "upstream/formats/mreflex.py": "5307a3597c4137ebcbc57dd207c85b5f62aa9d299089c3672cb673fb4e3bdb12",
   "upstream/formats/shader_schema.py": "6fb5c0512a0912a3c97984085b77f5277132af7f5b7ea045934477263217c5e1",
